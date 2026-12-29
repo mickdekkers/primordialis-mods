@@ -15,6 +15,8 @@
 //! - **Storage** ([`storage`]): where features keep files of their own.
 //! - **Files**: the log, settings, symbol cache and storage are kept in the game folder, shared by
 //!   every copy of the mod wherever its DLL is.
+//! - **Problems**: when the mod can't start, or not fully, the log says why in plain words, what the
+//!   player can do about it, and what a developer needs to fix it.
 //! - **Isolation**: a feature that panics is turned off (and its changes undone) while the rest keep
 //!   running. The mod allocates from its own heap, freed when the mod is unloaded.
 //!
@@ -23,6 +25,7 @@
 //! `events` and `lifecycle` connect the two to the features.
 
 mod alloc;
+mod environment;
 mod events;
 mod feature;
 mod freeze;
@@ -32,6 +35,8 @@ mod hook;
 mod lifecycle;
 pub mod log;
 mod module;
+mod panics;
+mod problem;
 pub mod settings;
 pub mod storage;
 

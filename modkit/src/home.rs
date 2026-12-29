@@ -37,14 +37,18 @@ pub(crate) fn move_old_files(
         }
         if to.exists() {
             done.push(Ok(format!(
-                "left {}: the game folder has its own",
+                "not using {}: the game folder has its own",
                 from.display()
             )));
             continue;
         }
         done.push(match move_file(&from, &to) {
             Ok(()) => Ok(format!("moved {} into the game folder", from.display())),
-            Err(e) => Err(format!("cannot move {}: {e}", from.display())),
+            Err(e) => Err(format!(
+                "cannot move {} into the game folder: {e}. It's still where it was, but the mod may start \
+                 without it.",
+                from.display()
+            )),
         });
     }
     for file in [format!("{name}.log"), format!("{name}.log.bak")] {
@@ -52,16 +56,24 @@ pub(crate) fn move_old_files(
         match fs::remove_file(&path) {
             Ok(()) => done.push(Ok(format!("deleted {}", path.display()))),
             Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => done.push(Err(format!("cannot delete {}: {e}", path.display()))),
+            Err(e) => done.push(Err(cannot_delete(&path, &e))),
         }
     }
     let cache = old.join(format!("{name}_cache"));
     match fs::remove_dir_all(&cache) {
         Ok(()) => done.push(Ok(format!("deleted {}", cache.display()))),
         Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => done.push(Err(format!("cannot delete {}: {e}", cache.display()))),
+        Err(e) => done.push(Err(cannot_delete(&cache, &e))),
     }
     done
+}
+
+fn cannot_delete(path: &Path, error: &std::io::Error) -> String {
+    format!(
+        "cannot delete {}, which an older version of the mod left there: {error}. That's harmless: the mod \
+         doesn't use it anymore.",
+        path.display()
+    )
 }
 
 /// Renames `from` to `to`, or copies it and deletes `from` when they're on different drives, which
@@ -136,7 +148,9 @@ mod tests {
 
         assert_eq!(done.len(), 1, "{done:?}");
         assert!(
-            done[0].as_ref().is_ok_and(|line| line.starts_with("left ")),
+            done[0]
+                .as_ref()
+                .is_ok_and(|line| line.starts_with("not using ")),
             "{done:?}"
         );
         assert_eq!(fs::read_to_string(old.join("my_mod.toml")).unwrap(), "old");

@@ -1,6 +1,7 @@
 //! Where the mod's DLL and the game's executable are.
 
 use std::ffi::CStr;
+use std::io;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::ptr;
@@ -52,11 +53,12 @@ pub fn own_range() -> Result<Range<usize>> {
     Ok(base..base + size)
 }
 
-/// Whether a module with this file name is loaded.
-pub fn is_loaded(name: &str) -> bool {
+/// The loaded module with this file name, if there is one.
+pub fn loaded(name: &str) -> Option<HMODULE> {
     let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     // SAFETY: A NUL-terminated module name; doesn't load anything.
-    !unsafe { GetModuleHandleW(name.as_ptr()) }.is_null()
+    let module = unsafe { GetModuleHandleW(name.as_ptr()) };
+    (!module.is_null()).then_some(module)
 }
 
 /// Returns the file path of `module`, or of the game's executable when `module` is null.
@@ -67,7 +69,10 @@ pub fn path(module: HMODULE) -> Result<PathBuf> {
         let len = unsafe { GetModuleFileNameW(module, buffer.as_mut_ptr(), buffer.len() as u32) }
             as usize;
         if len == 0 {
-            return Err("GetModuleFileNameW failed".into());
+            return Err(format!(
+                "GetModuleFileNameW failed: {}",
+                io::Error::last_os_error()
+            ));
         }
         if len < buffer.len() {
             buffer.truncate(len);
@@ -113,7 +118,7 @@ mod tests {
 
     #[test]
     fn tells_whether_a_module_is_loaded() {
-        assert!(is_loaded("kernel32.dll"));
-        assert!(!is_loaded("no_such_module_here.dll"));
+        assert!(loaded("kernel32.dll").is_some());
+        assert!(loaded("no_such_module_here.dll").is_none());
     }
 }

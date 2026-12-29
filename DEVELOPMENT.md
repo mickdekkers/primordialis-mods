@@ -17,7 +17,9 @@ install it, see the [README](README.md).
   `pdbs.zip` into `primordialis_qol_cache` (once per game version, removing older ones), and uses
   Windows' DbgHelp to look up the functions, globals and struct layouts it needs by name. Each field is
   checked at the size the mod uses it at, so if a game update changes something the mod relies on, the
-  mod turns itself off and says why in the log instead of reading the wrong memory.
+  mod turns itself off and says why in the log instead of reading the wrong memory. The extracted PDB is
+  compared with the one in `pdbs.zip` (by size and CRC) at each start, and extracted again if it was
+  damaged.
 - **Hooks.** It hooks game functions with [`detour`](https://crates.io/crates/detour):
   `render_game`, for the camera, the UI and the mouse of the frame being rendered,
   `begin_trace_stage`, which marks the start of each rendering stage, and `do_text_button`, which
@@ -120,6 +122,33 @@ which is called before the mod unloads or if the feature panics. When a feature 
 bindings don't have yet, add it to `modkit/src/game/`: resolve it by name in `bindings.rs`, then expose
 it through a safe accessor.
 
+### The log and its reports
+
+The log starts with the mod's version, what loaded it, the game's executable and symbols (which tell
+which game version it is) and the version of Windows. An entry can have several lines: a line starting
+with `[` starts a new one.
+
+When the mod can't start, it logs one report (`modkit/src/problem.rs`): what happened and what to do, for
+the player, then the findings and the environment, for a developer. It's complete by itself, so a player
+can paste only that. Its first line ends with a code, which says what kind of problem it is:
+
+| Code | What happened |
+|---|---|
+| `game-changed` | The game's functions or data aren't what the bindings expect. The details list every mismatch. |
+| `symbols-missing` | There's no `pdbs.zip` in the game folder. |
+| `symbols-unreadable` | `pdbs.zip`, or the PDB in it, is damaged or can't be opened. |
+| `symbols-mismatched` | `pdbs.zip` doesn't have the PDB of the running executable. |
+| `cannot-write` | The PDB can't be written to `primordialis_qol_cache`. |
+| `hooking-failed` | The game's functions can't be hooked. |
+| `already-running` | Another copy of the mod, or another modkit mod, already hooked them. |
+| `unexpected` | Anything else, including panics. |
+| `parts-off` | The mod runs, but some `Optional` bindings didn't resolve. |
+| `feature-off` | A feature panicked, and is off. |
+
+Startup code returns a `Problem` where the kind matters; a plain `String` error becomes `unexpected`. A
+new kind needs a code, a headline, an explanation and its fixes, which the tests check: advice has to be
+safe to follow blindly, so it never touches saves, found cells or settings, or the PC's protection.
+
 ## Building
 
 Requires Rust (stable, MSVC toolchain) on Windows, with the Windows SDK that Visual Studio's C++ build
@@ -185,7 +214,7 @@ would start that copy as well.
 The host loads copies of the mod from `target\release\hot_reload\`, so builds can overwrite the
 original. It logs to `primordialis_qol_hot_reload.log`, next to itself; the mod keeps logging to
 `primordialis_qol.log` in the game folder, and uses the same settings and found cells as every other
-copy of the mod.
+copy of the mod. The mod's log says why a build didn't start; the host's log has its full path.
 
 - Hooks are only patched while the game's other threads are paused, and none of them is executing the
   code being patched. Before a build is unloaded, the host also waits until no thread is inside it.

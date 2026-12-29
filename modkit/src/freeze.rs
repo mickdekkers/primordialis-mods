@@ -3,6 +3,7 @@
 //! While threads are paused, the calling code must not take locks those threads could hold: no
 //! logging, and no allocation other than from the mod's private heap (see `alloc`).
 
+use std::io;
 use std::ops::Range;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -199,7 +200,10 @@ fn other_thread_ids() -> Result<Vec<u32>> {
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if snapshot == INVALID_HANDLE_VALUE {
-            return Err("cannot list the game's threads".into());
+            return Err(format!(
+                "cannot list the game's threads: {}",
+                io::Error::last_os_error()
+            ));
         }
         let (process, current) = (GetCurrentProcessId(), GetCurrentThreadId());
         let mut ids = Vec::new();
@@ -236,6 +240,9 @@ fn pause_other_threads(capacity: &mut usize) -> Result<Option<Paused>> {
 #[derive(Debug)]
 pub struct Stats {
     pub attempts: u32,
+    /// The attempts that failed because a thread couldn't be paused, rather than because `attempt`
+    /// returned `None`.
+    pub unpausable: u32,
     /// The longest time the other threads were paused in one attempt.
     pub longest_pause: Duration,
 }
@@ -251,13 +258,16 @@ pub fn while_paused<T>(
     let deadline = Instant::now() + timeout;
     let mut stats = Stats {
         attempts: 0,
+        unpausable: 0,
         longest_pause: Duration::ZERO,
     };
     let mut capacity = 256;
     loop {
         let started = Instant::now();
         // The threads are resumed as soon as `attempt` returns.
-        let result = pause_other_threads(&mut capacity)?.and_then(|paused| attempt(&paused));
+        let paused = pause_other_threads(&mut capacity)?;
+        stats.unpausable += u32::from(paused.is_none());
+        let result = paused.and_then(|paused| attempt(&paused));
         stats.attempts += 1;
         stats.longest_pause = stats.longest_pause.max(started.elapsed());
         if let Some(result) = result {
@@ -265,8 +275,9 @@ pub fn while_paused<T>(
         }
         if Instant::now() >= deadline {
             return Err(format!(
-                "the game's threads didn't reach a safe point within {timeout:?} ({} attempts)",
-                stats.attempts
+                "the game's threads didn't reach a safe point within {timeout:?} ({} attempts, {} of \
+                 them because a thread couldn't be paused)",
+                stats.attempts, stats.unpausable
             ));
         }
         thread::sleep(Duration::from_millis(1));

@@ -132,6 +132,10 @@ impl FoundCells {
             .loaded
             .is_some_and(|loaded| loaded.elapsed() >= PENDING_TIMEOUT);
         if !self.pending.is_empty() && loaded_long_ago && !pickups.is_empty() {
+            log::info(&format!(
+                "forgot {} found cells: their pickups are gone",
+                self.pending.len()
+            ));
             self.pending.clear();
             self.dirty = true;
         }
@@ -156,10 +160,12 @@ impl FoundCells {
     fn switch_world(&mut self, world: (Option<Run>, MapId)) {
         self.save();
         self.pending = world.0.map(|run| self.store.cells(run)).unwrap_or_default();
-        if !self.pending.is_empty() {
+        if let Some(run) = world.0 {
             log::info(&format!(
-                "remembered {} found cells for this run",
-                self.pending.len()
+                "{} found cells remembered for this run ({:?}, seed {})",
+                self.pending.len(),
+                run.slot,
+                run.seed
             ));
         }
         self.world = Some(world);

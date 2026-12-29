@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'The cells you''ve found are no longer lost when their file can''t be read for a moment, or was saved by another version of the mod: the mod leaves the file alone or keeps a copy.'
+time: 2026-12-29T20:15:44.1847248+01:00

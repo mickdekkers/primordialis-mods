@@ -155,16 +155,10 @@ pub(crate) struct TranslationInfo {
     pub combine_material_index: i32,
 }
 
-/// The game's `wall_t`, as `wall_map` returns it. `flow` and `air_dist` aren't read, only mirrored
-/// for the struct's size.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct WallSample {
-    pub dist: f32,
-    pub gradient: Real2,
-    pub flow: Real2,
-    pub air_dist: f32,
-}
+/// Room for the `wall_t` that `wall_map` returns: more than it needs, so that the game can add fields
+/// to it (`bindings` checks that it fits, and finds the fields read).
+#[repr(C, align(16))]
+pub(crate) struct WallBuffer(pub [u8; 256]);
 
 /// A sample of the wall distance field (the game's `wall_t`).
 #[derive(Clone, Copy, Debug)]
@@ -173,15 +167,6 @@ pub(crate) struct Wall {
     pub dist: f32,
     /// Unit direction away from the wall.
     pub gradient: Real2,
-}
-
-impl From<WallSample> for Wall {
-    fn from(sample: WallSample) -> Self {
-        Wall {
-            dist: sample.dist,
-            gradient: sample.gradient,
-        }
-    }
 }
 
 #[cfg(test)]

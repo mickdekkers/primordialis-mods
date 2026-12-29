@@ -33,6 +33,21 @@ impl Stage<'static> {
     pub const CELL_PICKUPS: Stage<'static> = Stage(c"cell pickups");
 }
 
+/// The stages the features use that every frame has, and what the player misses without each: the
+/// game's code has their names, not its symbols, so whether they're still there only shows once the
+/// game renders. `racing_overlay` isn't one: the game skips it while no body is selected
+/// (`w.selected_body`), such as after the player died.
+pub(crate) const USED_STAGES: [(Stage<'static>, &str); 2] = [
+    (
+        Stage::MENUS,
+        "the map shows no cell icons, and the cells you come across aren't remembered",
+    ),
+    (
+        Stage::CELL_PICKUPS,
+        "cells near you still show in the world while their map icons are spread out",
+    ),
+];
+
 impl<'a> Stage<'a> {
     pub(crate) fn new(name: &'a CStr) -> Self {
         Stage(name)
@@ -142,15 +157,19 @@ impl<'a> Frame<'a> {
     }
 
     /// Draws filled circles with the game's circle renderer, into the framebuffer bound at the
-    /// current stage, with the frame's camera.
+    /// current stage, with the frame's camera. Draws nothing if this version of the game doesn't have
+    /// `draw_circles` as expected.
     pub fn draw_circles(&self, circles: &[CircleRenderInfo]) {
         let Some(count) = draw_count(circles) else {
+            return;
+        };
+        let Some(draw_circles) = self.game.bindings.draw_circles.ok() else {
             return;
         };
         let camera = self.camera().matrix;
         // SAFETY: The game's `draw_circles`, called on the render thread with `count` circles.
         unsafe {
-            let draw: DrawCircles = std::mem::transmute(self.game.bindings.draw_circles);
+            let draw: DrawCircles = std::mem::transmute(draw_circles);
             draw(circles.as_ptr(), count, &camera);
         }
     }
@@ -159,8 +178,12 @@ impl<'a> Frame<'a> {
 /// Drawing lines.
 impl Frame<'_> {
     /// Draws lines with the game's line renderer, into the framebuffer bound at the current stage,
-    /// with the frame's camera.
+    /// with the frame's camera. Draws nothing if this version of the game doesn't have `draw_lines` as
+    /// expected.
     pub fn draw_lines(&self, lines: &[LineRenderInfo]) {
+        let Some(draw_lines) = self.game.bindings.draw_lines.ok() else {
+            return;
+        };
         for batch in lines.chunks(MAX_LINES_PER_DRAW) {
             let Some(count) = draw_count(batch) else {
                 return;
@@ -169,7 +192,7 @@ impl Frame<'_> {
             // context, of which it only reads the camera, and `count` lines, few enough to fit its
             // vertex buffer.
             unsafe {
-                let draw: DrawLines = std::mem::transmute(self.game.bindings.draw_lines);
+                let draw: DrawLines = std::mem::transmute(draw_lines);
                 draw(self.render_context as *const c_void, batch.as_ptr(), count);
             }
         }

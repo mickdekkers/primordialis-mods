@@ -7,6 +7,7 @@
 //! A detour counts itself as running with [`InFlight::enter`], and calls the original function
 //! through the [`Original`] it was registered with.
 
+use std::error::Error;
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::ops::Range;
@@ -20,6 +21,7 @@ use windows_sys::Win32::System::Memory::{
     VirtualQuery,
 };
 
+use crate::problem::{Problem, ProblemKind};
 use crate::{Result, freeze, log, module};
 
 /// How long to keep trying to find a moment when patching is safe.
@@ -114,16 +116,19 @@ pub struct Hooks {
 
 impl Hooks {
     /// Creates the hooks (and their trampolines), without enabling them yet.
-    pub fn new(hooks: Vec<Hook>) -> Result<Self> {
+    pub fn new(hooks: Vec<Hook>) -> std::result::Result<Self, Problem> {
         let creating = Instant::now();
         let mut created = Vec::with_capacity(hooks.len());
         for hook in hooks {
             if let Some(existing) = existing_hook(hook.target) {
                 // E.g. another copy of the mod that couldn't be unloaded: the mod would run twice.
                 if existing.by_modkit {
-                    return Err(format!(
-                        "{} is already hooked by a modkit mod ({})",
-                        hook.name, existing.by
+                    return Err(Problem::new(
+                        ProblemKind::AlreadyRunning,
+                        format!(
+                            "{} is already hooked by a modkit mod: {}",
+                            hook.name, existing.by
+                        ),
                     ));
                 }
                 // Another mod, e.g. one hooked through MinHook by the Nucleus mod loader. Hooking on
@@ -137,7 +142,9 @@ impl Hooks {
             // SAFETY: Guaranteed by `Hook::new`.
             let detour =
                 unsafe { RawDetour::new(hook.target as *const (), hook.detour as *const ()) }
-                    .map_err(|e| format!("cannot hook {}: {e}", hook.name))?;
+                    .map_err(|e| {
+                        Problem::new(ProblemKind::HookingFailed, cannot_hook(&hook, &e))
+                    })?;
             hook.original
                 .store(detour.trampoline() as usize, Ordering::Release);
             created.push((hook, detour));
@@ -151,7 +158,8 @@ impl Hooks {
     }
 
     /// Enables every hook, or none. Detours may run as soon as this starts.
-    pub fn enable(&self) -> Result<()> {
+    pub fn enable(&self) -> std::result::Result<(), Problem> {
+        let failed = |error| Problem::new(ProblemKind::HookingFailed, error);
         let prologues: Vec<Range<usize>> =
             self.hooks.iter().map(|(hook, _)| hook.prologue()).collect();
         let (result, stats) = freeze::while_paused(PATCH_TIMEOUT, |paused| {
@@ -161,8 +169,9 @@ impl Hooks {
             }
             // SAFETY: No other thread is running, or executing the code being patched.
             Some(unsafe { self.set_enabled(true) })
-        })?;
-        result?;
+        })
+        .map_err(failed)?;
+        result.map_err(|error| failed(error.describe()))?;
         log::info(&format!("hooks enabled ({stats:?})"));
         Ok(())
     }
@@ -191,19 +200,26 @@ impl Hooks {
             undo();
             // SAFETY: No other thread is running, or inside the mod or the code being patched.
             Some(unsafe { self.set_enabled(false) })
+        })
+        .map_err(|error| {
+            format!(
+                "{error}; {} calls into the mod in progress",
+                IN_FLIGHT.load(Ordering::SeqCst)
+            )
         })?;
-        result?;
+        result.map_err(|error| error.describe())?;
         log::info(&format!("hooks disabled ({stats:?})"));
         Ok(())
     }
 
-    /// Enables or disables every hook, or rolls back and fails.
+    /// Enables or disables every hook, or rolls back and fails. The error is only described once the
+    /// threads run again, since looking up Windows' message for it may take a lock one of them holds.
     ///
     /// # Safety
     ///
     /// Other threads must be paused, and not executing the prologues. When disabling, no thread may
     /// be inside a detour. Runs while threads are paused (see `freeze`).
-    unsafe fn set_enabled(&self, enabled: bool) -> Result<()> {
+    unsafe fn set_enabled(&self, enabled: bool) -> std::result::Result<(), ToggleError> {
         let toggle = |detour: &RawDetour, enabled: bool| {
             // SAFETY: Guaranteed by the caller.
             unsafe {
@@ -213,20 +229,18 @@ impl Hooks {
                     detour.disable()
                 }
             }
-            .is_ok()
         };
         for (done, (hook, detour)) in self.hooks.iter().enumerate() {
-            if !toggle(detour, enabled) {
+            if let Err(error) = toggle(detour, enabled) {
+                let mut rolled_back = true;
                 for (_, detour) in self.hooks[..done].iter().rev() {
-                    toggle(detour, !enabled);
+                    rolled_back &= toggle(detour, !enabled).is_ok();
                 }
-                return Err(if enabled {
-                    format!("cannot enable the {} hook", hook.name)
-                } else {
-                    format!(
-                        "cannot disable the {} hook (was it patched again by something else?)",
-                        hook.name
-                    )
+                return Err(ToggleError {
+                    hook: hook.name,
+                    enabling: enabled,
+                    error,
+                    rolled_back,
                 });
             }
         }
@@ -234,9 +248,57 @@ impl Hooks {
     }
 }
 
+/// Why `Hooks::set_enabled` failed.
+#[derive(Debug)]
+struct ToggleError {
+    hook: &'static str,
+    enabling: bool,
+    error: detour::Error,
+    /// Whether the hooks changed before this one were changed back.
+    rolled_back: bool,
+}
+
+impl ToggleError {
+    fn describe(&self) -> String {
+        format!(
+            "cannot {} the {} hook: {}{}",
+            if self.enabling { "enable" } else { "disable" },
+            self.hook,
+            describe(&self.error),
+            if self.rolled_back {
+                ""
+            } else {
+                " (and the hooks changed before it couldn't be changed back)"
+            }
+        )
+    }
+}
+
+/// Why `hook` can't be created, with the start of the function: whether something patched it, or
+/// it's code that can't be moved.
+fn cannot_hook(hook: &Hook, error: &detour::Error) -> String {
+    let code = read::<[u8; PATCH_LENGTH]>(hook.target)
+        .map_or("unreadable".to_owned(), |code| format!("{code:02x?}"));
+    format!(
+        "cannot hook {}: {} (its code at {:#x} is {code})",
+        hook.name,
+        describe(error),
+        hook.target
+    )
+}
+
+/// The error with what caused it, such as Windows' own error.
+fn describe(error: &detour::Error) -> String {
+    match error.source() {
+        Some(source) => format!("{error}: {source}"),
+        None => error.to_string(),
+    }
+}
+
 /// A hook something else already put on a function.
 struct ExistingHook {
-    /// The file name of the module its jumps lead to, or their address when that isn't in a module.
+    /// The file name of the module its jumps lead to (its path if it's a modkit mod, to find the second
+    /// copy by), or their address when that isn't in a module.
     by: String,
     /// Whether that module is a modkit mod.
     by_modkit: bool,
@@ -246,14 +308,19 @@ struct ExistingHook {
 fn existing_hook(target: usize) -> Option<ExistingHook> {
     let detour = follow_jumps(jump_destination(target)?);
     let hooker = module::containing(detour);
-    Some(ExistingHook {
-        by: hooker
-            .and_then(|module| module::path(module).ok())
-            .and_then(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
-            .unwrap_or_else(|| format!("code at {detour:#x}")),
-        by_modkit: hooker
-            .is_some_and(|module| module::exports(module, modkit_protocol::EXPORT_API_VERSION)),
-    })
+    let by_modkit =
+        hooker.is_some_and(|module| module::exports(module, modkit_protocol::EXPORT_API_VERSION));
+    let path = hooker.and_then(|module| module::path(module).ok());
+    let by = match path {
+        Some(path) if by_modkit => path.display().to_string(),
+        Some(path) => path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        None => format!("code at {detour:#x}"),
+    };
+    Some(ExistingHook { by, by_modkit })
 }
 
 /// Where the jump at `address` goes, if it starts with one of the jumps hooking libraries write.
@@ -512,6 +579,35 @@ mod tests {
         unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) };
         // Freed memory belongs to no allocation, but its range still holds the address.
         assert!(allocation_range(base + 5).unwrap().contains(&(base + 5)));
+    }
+
+    /// The report has the start of the function, and says why it can't be hooked.
+    #[test]
+    fn functions_that_cant_be_hooked_are_reported_with_their_code() {
+        // Not executable, so never hooked.
+        static DATA: [u8; 32] = [0xCC; 32];
+        let target = DATA.as_ptr() as usize;
+        // SAFETY: Never enabled.
+        let hook = unsafe { Hook::new("some_data", target, our_detour as Function, &ORIGINAL) };
+        let problem = Hooks::new(vec![hook]).err().unwrap();
+        assert_eq!(problem.kind, ProblemKind::HookingFailed);
+        let detail = &problem.details[0];
+        assert!(detail.contains("cannot hook some_data: address is not executable"));
+        assert!(detail.contains("[cc, cc, cc,"), "{detail}");
+    }
+
+    #[test]
+    fn failures_to_change_hooks_say_what_state_they_are_left_in() {
+        let error = |rolled_back| ToggleError {
+            hook: "render_game",
+            enabling: true,
+            error: detour::Error::TargetModified,
+            rolled_back,
+        };
+        let described = error(true).describe();
+        assert!(described.starts_with("cannot enable the render_game hook: target has"));
+        assert!(!described.contains("changed back"));
+        assert!(error(false).describe().contains("couldn't be changed back"));
     }
 
     #[test]
