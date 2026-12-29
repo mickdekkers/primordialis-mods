@@ -21,6 +21,11 @@ $texts = @(
 )
 $strings = $texts | ForEach-Object { [regex]::Matches($_, '[\x20-\x7e]{6,}') } | ForEach-Object Value
 
+# The workspace's source files, with either separator.
+$files = git -C "$PSScriptRoot/../.." ls-files '*.rs'
+if ($LASTEXITCODE -or -not $files) { throw "cannot list the workspace's source files" }
+$files = ($files | ForEach-Object { [regex]::Escape($_) -replace '/', '[\\/]' }) -join '|'
+
 $problems = [Collections.Generic.List[string]]::new()
 $roots = [ordered]@{
     '/cargo (crates)'   = '/cargo[\\/]registry[\\/]src[\\/]'
@@ -29,7 +34,7 @@ $roots = [ordered]@{
     # Crates std itself uses; the Rust project's builds already map them here.
     '/rust/deps (std)'  = '/rust/deps[\\/]'
     '/build (the repo)' = '/build[\\/]'
-    'the repo'          = '^(src|modkit|protocol|hot_reload)[\\/]'
+    'the repo'          = "^(src|modkit|protocol|hot_reload)[\\/]|^[^\\/]+($files)"
 }
 $counts = [ordered]@{}
 $roots.Keys | ForEach-Object { $counts[$_] = 0 }
@@ -41,7 +46,9 @@ foreach ($s in $strings) {
     foreach ($m in [regex]::Matches($s, '[\w.+\-/\\]+\.rs(?!\w)')) {
         $path = $m.Value
         # Other text can sit right before a path in the binary (e.g. "...< 40/rustc/..."), so the
-        # neutral roots may come after a prefix; a relative path (anchored with ^) must start it.
+        # neutral roots may come after a prefix. A relative path (anchored with ^) must start it, or be
+        # one of the workspace's files right after text that isn't part of a path, having no separator
+        # (e.g. "NormalSandboxsrc\spread\mod.rs").
         $root = $roots.Keys | Where-Object { $path -match $roots[$_] } | Select-Object -First 1
         if ($root) { $counts[$root]++ } else { $problems.Add("source path with an unexpected root: $path") }
     }
