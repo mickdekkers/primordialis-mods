@@ -2,12 +2,14 @@
 
 use std::ffi::c_void;
 
-use super::types::{Real2, Wall, WallSample};
+use super::bindings::{PickupTooltipBindings, WallBindings};
+use super::types::{Real2, Wall, WallBuffer};
 use super::{Game, read, write};
 
-/// `wall_t wall_map(map_t*, real_2, bool)`. The 24-byte `wall_t` is returned through a hidden pointer
-/// argument, which Rust does as well for this signature.
-type WallMap = unsafe extern "C" fn(*const c_void, Real2, bool) -> WallSample;
+/// `wall_t wall_map(map_t*, real_2, bool)`. The x64 ABI returns a struct larger than 8 bytes through a
+/// pointer to room for it, passed before the other arguments. Passing it ourselves, instead of having
+/// Rust do it for a mirror of `wall_t`, lets the room be larger than the struct.
+type WallMap = unsafe extern "C" fn(*mut WallBuffer, *const c_void, Real2, bool) -> *mut WallBuffer;
 /// `float light_value(map_t*, real_2)`: blends `map.light` of the hexes around the position.
 type LightValue = unsafe extern "C" fn(*const c_void, Real2) -> f32;
 
@@ -196,9 +198,9 @@ impl<'a> Material<'a> {
     }
 
     /// How much of a body's genome size the cell takes up.
-    pub fn genome_size(&self) -> f32 {
+    pub(super) fn genome_size(&self, tooltip: &PickupTooltipBindings) -> f32 {
         // SAFETY: `material_t.genome_size`, a float.
-        unsafe { read(self.address + self.game.bindings.material_genome_size) }
+        unsafe { read(self.address + tooltip.material_genome_size) }
     }
 
     /// RGBA.
@@ -247,9 +249,9 @@ impl<'a> Map<'a> {
         }
     }
 
-    /// The light (`light_at`) most biomes give their hexes, and so most of the map: the default of
-    /// `biome_type.light`, a value in the game's biome definitions (not a symbol), taken from the
-    /// current build.
+    /// A common light (`light_at`) for biomes to give their hexes: the `biome_type.light` of several of
+    /// them, such as the safe zones, with most of the others brighter. A value in the game's biome
+    /// definitions (`init_biome_types`' code, not a symbol), taken from the current build.
     pub const NORMAL_LIGHT: f32 = 0.5;
 
     pub fn id(&self) -> MapId {
@@ -261,7 +263,7 @@ impl<'a> Map<'a> {
     }
 
     /// How lit the map is at `pos`, blended between the hexes around it. Biomes light their hexes
-    /// (`NORMAL_LIGHT` by default, from 0.3 to 1 in this game version), and dark areas, which the
+    /// (from 0.3 to 1 in this game version, besides the dark biome's 0), and dark areas, which the
     /// player lights up with light cells, set theirs to 0. `None` if this version of the game doesn't
     /// have `light_value` as expected.
     pub fn light_at(&self, pos: Real2) -> Option<f32> {
@@ -277,23 +279,43 @@ impl<'a> Map<'a> {
 
     /// Where `pickup` will be once the game's physics pushes it out of walls. The game only simulates
     /// pickups near the camera: far away, a pickup stays where map generation put it, which can be
-    /// inside rock, until the physics pushes it out to the wall surface as the camera comes near.
+    /// inside rock, until the physics pushes it out to the wall surface as the camera comes near. Where
+    /// it is now if this version of the game doesn't have `wall_map` as expected.
     pub fn settled_position(&self, pickup: &Pickup) -> Real2 {
+        let Some(walls) = self.game.bindings.walls.ok() else {
+            return pickup.position();
+        };
         let wall_at = |at| {
-            let wall = self.wall_at(at);
+            let wall = self.wall_at(&walls, at);
             (wall.dist, wall.gradient)
         };
         push_out_of_walls(wall_at, pickup.position(), pickup.radius())
     }
 
     /// Samples the wall distance field the game's physics uses, at `pos`.
-    fn wall_at(&self, pos: Real2) -> Wall {
-        let bindings = self.game.bindings;
+    fn wall_at(&self, walls: &WallBindings, pos: Real2) -> Wall {
+        let map = self.game.bindings.world + self.game.bindings.map;
         // SAFETY: The game's `wall_map` with its `w.map`; `true` is what the pickup physics passes.
-        unsafe {
-            let wall_map: WallMap = std::mem::transmute(bindings.wall_map);
-            let sample = wall_map((bindings.world + bindings.map) as *const c_void, pos, true);
-            Wall::from(sample)
+        unsafe { sample_walls(walls, map, pos, true) }
+    }
+}
+
+/// Calls the game's `wall_map`.
+///
+/// # Safety
+///
+/// `walls` must describe a `wall_map` whose `wall_t` is over 8 bytes, fits a `WallBuffer` and has its
+/// fields at those offsets, and `map` must point to its `map_t`.
+unsafe fn sample_walls(walls: &WallBindings, map: usize, pos: Real2, physics: bool) -> Wall {
+    let mut sample = WallBuffer([0; 256]);
+    // SAFETY: Guaranteed by the caller.
+    unsafe {
+        let wall_map: WallMap = std::mem::transmute(walls.wall_map);
+        wall_map(&mut sample, map as *const c_void, pos, physics);
+        let address = sample.0.as_ptr() as usize;
+        Wall {
+            dist: read(address + walls.dist),
+            gradient: read(address + walls.gradient),
         }
     }
 }
@@ -360,6 +382,40 @@ mod tests {
         assert!(push_out_of_walls(nan, at, 2.0).same_bits(at));
         let infinite = |_| (-1.0, Real2::new(f32::INFINITY, 0.0));
         assert!(push_out_of_walls(infinite, at, 2.0).same_bits(at));
+    }
+
+    /// A `wall_map` whose `wall_t` has more fields than the mod knows, and others in between: called
+    /// like the game's, it's read right.
+    #[test]
+    fn walls_are_read_from_a_struct_with_other_fields() {
+        #[repr(C)]
+        struct NewerWall {
+            added: f32,
+            dist: f32,
+            also_added: [f32; 10],
+            gradient: Real2,
+            physics: bool,
+        }
+        extern "C" fn wall_map(map: *const f32, pos: Real2, physics: bool) -> NewerWall {
+            NewerWall {
+                added: 9.0,
+                // SAFETY: The test passes a float.
+                dist: unsafe { *map } + pos.x,
+                also_added: [8.0; 10],
+                gradient: Real2::new(pos.y, if physics { 1.0 } else { 2.0 }),
+                physics,
+            }
+        }
+        let walls = WallBindings {
+            wall_map: wall_map as *const () as usize,
+            dist: std::mem::offset_of!(NewerWall, dist),
+            gradient: std::mem::offset_of!(NewerWall, gradient),
+        };
+        let map = 100.0f32;
+        let pos = Real2::new(3.0, 4.0);
+        // SAFETY: `walls` describes the function above, which takes a float as its map.
+        let wall = unsafe { sample_walls(&walls, &raw const map as usize, pos, true) };
+        assert_eq!((wall.dist, wall.gradient), (103.0, Real2::new(4.0, 1.0)));
     }
 
     #[test]

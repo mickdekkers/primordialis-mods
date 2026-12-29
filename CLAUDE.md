@@ -25,7 +25,9 @@ and renaming the files would lose their settings and found cells. The repository
   the game, add a binding in `modkit/src/game/`: resolve it by name in `bindings.rs`, then expose it
   through a safe accessor. A binding the features can do without is `Optional`: if a game update
   breaks it, the mod still starts, and its accessor returns `None` (or its hook isn't installed)
-  instead of turning the whole mod off. Don't bind what no feature uses.
+  instead of turning the whole mod off, and the log tells the player what's missing (its `effect`).
+  All mismatches are collected (`Checks`), so one log shows everything a game update broke. Don't bind
+  what no feature uses.
 - **`primordialis_qol_hot_reload`** (`hot_reload/`): a development-only host DLL that swaps in new
   mod builds while the game runs, plus `primordialis_qol_inject.exe`, which loads the host into a game
   that is already running.
@@ -36,7 +38,10 @@ and renaming the files would lose their settings and found cells. The repository
   resolved by name with DbgHelp, from the PDB matching the running exe. That PDB is extracted from the
   game's `pdbs.zip`, which contains full private PDBs.
 - **Mirrored types:** every `#[repr(C)]` mirror of a game type must be checked against the PDB in
-  `bindings.rs`.
+  `bindings.rs`. Only mirror what the game reads from the mod. Read what the game fills in at the
+  offsets from the PDB instead, like `wall_map`'s `wall_t` (`WallBindings`): game updates add fields.
+- **Function signatures:** every function the mod calls or hooks is looked up with its full signature
+  (`Symbols::function`), so a changed one is refused instead of crashing the game.
 - **Field sizes:** every field read or written is resolved with the size it's used as
   (`TypeLayout::offset_of::<T>`), so a field whose type changed turns the mod off instead of being
   read or overwritten along with its neighbors.
@@ -54,9 +59,10 @@ and renaming the files would lose their settings and found cells. The repository
     are drawn by `do_pause_menu`, inside `render_game`). Features get a `MenuButton` to move, or to
     add labels to (`Feature::menu_button`). Only hooked if its bindings resolve.
   - Those are the only two stages that read the pickups one by one: `racing_overlay` draws a marker
-    for every pickup within range of the camera, and `cell pickups` queues the pickups near the
-    camera to be drawn in the world, faded by `cell_pickup.alpha`. Features change pickups for one
-    of these stages only, and change them back when it ends (and in `revert`).
+    for every pickup within range of the camera (faded out for lit pickups within about 1000 units),
+    and `cell pickups` queues the pickups near the camera to be drawn in the world, faded by
+    `cell_pickup.alpha`. Features change pickups for one of these stages only, and change them back
+    when it ends (and in `revert`).
 - **Features sharing state:** features are `Send` and separate, so shared state lives in an
   `Arc<Mutex<_>>` created in `entry!`'s `features` (see `src/grid_pickups.rs`). It's only locked in
   stage callbacks, with `try_lock`, and never in `revert` (which can use atomics, like
@@ -64,9 +70,10 @@ and renaming the files would lose their settings and found cells. The repository
   `cell pickups` and `racing_overlay` see the previous frame's.
 - **Simulation clock:** `w.frame_number` counts simulation steps at a fixed 120 per second, so it's
   frame-rate independent. Use it for animation timing.
-- **Map light:** each biome lights its hexes of `map.light` (`biome_type.light`: 0.5 by default, 0.3
-  to 1), and the darkness modifier (`biome_darkness`) sets its hexes to 0 and leaves light cells at the
-  entrances. The game's `light_value` blends it between hexes (`Map::light_at`), and the light changes
+- **Map light:** each biome lights its hexes of `map.light` (`biome_type.light`: 0 in
+  the `DARK` biome, 0.3 in `TOXC`, 0.5 in several such as `SAFE`, and 0.7 to 1 in the rest), and the
+  darkness modifier (`biome_darkness`) sets its hexes to 0 and leaves light cells at the entrances. The
+  game's `light_value` blends it between hexes (`Map::light_at`), and the light changes
   at runtime (`set_glowing_walls` runs when a boss dies).
 - **Exploring and sight:** exploring ignores light: `update_cells` explores every hex around
   `w.camera_pos` (`Game::view_center`), lit or not, within a hardcoded 1000 units (3000 with
@@ -81,8 +88,8 @@ and renaming the files would lose their settings and found cells. The repository
   - The game only simulates pickups near the camera; far away they can sit inside rock.
   - `is_combo` pickups only come from map generation. The sandbox combo tool can't produce one.
     Placing another cell type next to one merges them into a combo cell ("Combo Cell").
-- **Overloads:** some game functions are C++ overloads sharing a name (such as `draw_line`). Resolve
-  those with `Symbols::function(name, params)`.
+- **Overloads:** some game functions are C++ overloads sharing a name (such as `draw_line`). The
+  signature given to `Symbols::function` tells them apart.
 
 ## Invariants
 
@@ -103,6 +110,16 @@ These keep hooking and unloading safe while the game runs:
   unmodified. Features that panic are turned off on their own.
 - **Changing the host exports means bumping `modkit_protocol::API_VERSION`.** Hosts refuse
   mismatched builds and keep the build that's running.
+
+## Log messages
+
+- When the mod can't start, or parts of it are off, it logs one report (`modkit/src/problem.rs`) that
+  stands on its own: what happened and what to do, in plain English for players, then every finding and
+  the environment, for a developer. `DEVELOPMENT.md` lists the codes.
+- **Advice must be safe to follow blindly:** never risk saves, found cells or settings, or the PC's
+  protection. Only claim the game is unchanged when it is.
+- Warnings say what the player misses and what they can do, with the error itself.
+- An unusable found cells file is never overwritten without a copy (`src/found_cells/store.rs`).
 
 ## Building and testing
 
@@ -127,7 +144,8 @@ These keep hooking and unloading safe while the game runs:
   `primordialis_qol.log.bak`; builds the host swaps in append to it. Settings are in
   `primordialis_qol.toml`, symbols are cached in `primordialis_qol_cache/`. On start, the mod moves the
   settings and found cells older versions kept next to the DLL into the game folder, and deletes the old
-  log and cache there. The host logs next to itself, to `primordialis_qol_hot_reload.log`.
+  log and cache there. If the log can't be written there, it goes to `%TEMP%`. The host logs next
+  to itself, to `primordialis_qol_hot_reload.log`.
 - With the hot reload host loaded (see `DEVELOPMENT.md`), every `cargo build --release` of the mod is
   swapped into the running game, so build once the edits are complete. `cargo check`, `clippy` and
   `test` don't write the DLL.

@@ -21,6 +21,7 @@ use std::marker::PhantomData;
 use std::ptr;
 
 pub use menu::MenuButton;
+pub(crate) use render::USED_STAGES;
 pub use render::{Camera, Frame, Stage};
 pub use tooltip::{PickupTooltip, WorldTooltip};
 pub use types::{CircleRenderInfo, IconRenderInfo, LineRenderInfo, Real2, Real4x4};

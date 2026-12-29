@@ -5,13 +5,15 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use modkit::{log, storage};
 use serde::{Deserialize, Serialize};
 
 pub const FILE: &str = "detected.bin";
-/// Bumped whenever the format changes: a file of another version is started over.
+/// Bumped whenever the format changes: a file of another version is started over
+/// from, and a copy of it is kept.
 const VERSION: u32 = 1;
 
 /// Which of the game's saves a run is kept in.
@@ -55,6 +57,9 @@ struct RunCells {
 #[derive(Default)]
 pub struct Store {
     runs: Option<Vec<RunCells>>,
+    /// Whether the file has cells that couldn't be read or copied: then it's never written to, so
+    /// that they aren't lost.
+    keep_file: bool,
     /// Whether writing the file failed already, so that it's only logged once.
     warned: bool,
     /// Whether how long saving takes was logged: once, since it's done on the render thread.
@@ -79,12 +84,17 @@ impl Store {
         runs.push(RunCells { run, cells });
     }
 
-    /// Writes the file. Returns whether it worked.
+    /// Writes the file, unless that would lose what's in it. Returns whether that worked: if not, it's
+    /// worth trying again.
     pub fn save(&mut self) -> bool {
         storage::path(FILE).is_some_and(|path| self.save_to(&path))
     }
 
     fn save_to(&mut self, path: &Path) -> bool {
+        self.runs();
+        if self.keep_file {
+            return true;
+        }
         let started = Instant::now();
         let contents = Contents {
             version: VERSION,
@@ -112,7 +122,8 @@ impl Store {
                 if !self.warned {
                     self.warned = true;
                     log::warn(&format!(
-                        "cannot save the found cells to {}: {error}",
+                        "cannot save the found cells, so the ones found from now on may be forgotten when the \
+                         game closes: {}: {error}. The mod keeps trying. Check that the drive has free space.",
                         path.display()
                     ));
                 }
@@ -123,41 +134,97 @@ impl Store {
 
     fn runs(&mut self) -> &mut Vec<RunCells> {
         self.runs.get_or_insert_with(|| {
-            storage::path(FILE)
-                .map(|path| read(&path))
-                .unwrap_or_default()
+            let read = storage::path(FILE).map_or(Some(Vec::new()), |path| read(&path));
+            self.keep_file = read.is_none();
+            read.unwrap_or_default()
         })
     }
 }
 
-/// The runs in the file at `path`, or none if there's no file yet or it can't be used.
-fn read(path: &Path) -> Vec<RunCells> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Vec::new(),
-        Err(error) => {
-            log::warn(&format!("cannot read {}: {error}", path.display()));
-            return Vec::new();
+/// How often to try to read the file, and how long to wait in between: another program, such as a
+/// virus scanner, may have it open for a moment.
+const READ_ATTEMPTS: u32 = 5;
+const READ_RETRY_DELAY: Duration = Duration::from_millis(20);
+
+/// The runs in the file at `path`. Empty if there's no file yet, or if it can't be used but a copy of
+/// it was kept. `None` if it may have runs that writing to it would lose.
+fn read(path: &Path) -> Option<Vec<RunCells>> {
+    let mut attempt = 1;
+    let bytes = loop {
+        match fs::read(path) {
+            Ok(bytes) => break bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Some(Vec::new()),
+            Err(_) if attempt < READ_ATTEMPTS => {
+                attempt += 1;
+                thread::sleep(READ_RETRY_DELAY);
+            }
+            Err(error) => {
+                log::warn(&format!(
+                    "cannot read the cells found earlier, so the map doesn't show them now, and cells found \
+                     from now on aren't remembered, to not overwrite them. Restart the game to try again; if \
+                     that doesn't help, restart your PC, in case another program keeps the file in use. The \
+                     file: {}: {error}",
+                    path.display()
+                ));
+                return None;
+            }
         }
     };
     match postcard::from_bytes::<Contents>(&bytes) {
-        Ok(contents) if contents.version == VERSION => contents.runs,
+        Ok(contents) if contents.version == VERSION => Some(contents.runs),
         Ok(contents) => {
             log::warn(&format!(
-                "{} is from another version of the mod (format {}), starting over",
+                "the cells found earlier were saved by another version of the mod, so they don't show until \
+                 you come near them again: {} has format {}, this version uses {VERSION}",
                 path.display(),
                 contents.version
             ));
-            Vec::new()
+            keep_copy(path, &bytes).then(Vec::new)
         }
         Err(error) => {
             log::warn(&format!(
-                "{} can't be read, starting over: {error}",
-                path.display()
+                "the cells found earlier can't be read, so they don't show until you come near them again: {} \
+                 ({} bytes) is damaged, or from another version of the mod: {error}",
+                path.display(),
+                bytes.len()
             ));
-            Vec::new()
+            keep_copy(path, &bytes).then(Vec::new)
         }
     }
+}
+
+/// Copies the file at `path`, which can't be used and has the contents `bytes`, next to it, since the
+/// next save replaces it: the version of the mod that wrote it can still use it. Earlier copies are
+/// kept too. Returns whether there is a copy.
+fn keep_copy(path: &Path, bytes: &[u8]) -> bool {
+    let copies = (1u32..).map(|n| match n {
+        1 => path.with_extension("bin.bak"),
+        n => path.with_extension(format!("bin.bak{n}")),
+    });
+    for copy in copies {
+        match fs::read(&copy) {
+            Ok(copied) if copied == bytes => return true,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return match fs::write(&copy, bytes) {
+                    Ok(()) => {
+                        log::info(&format!("kept a copy of them: {}", copy.display()));
+                        true
+                    }
+                    Err(error) => {
+                        let _ = fs::remove_file(&copy);
+                        log::warn(&format!(
+                            "cells found from now on aren't remembered, to not overwrite the earlier \
+                             ones: cannot copy those to {}: {error}. Check that the drive has free space.",
+                            copy.display()
+                        ));
+                        false
+                    }
+                };
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -224,7 +291,7 @@ mod tests {
         assert!(store.save_to(&path));
         assert!(store.save_to(&path), "and again, over the last one");
 
-        let runs = read(&path);
+        let runs = read(&path).unwrap();
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0].run, run(Slot::Normal, 7, 1));
         assert_eq!(runs[0].cells, [CELL]);
@@ -248,11 +315,11 @@ mod tests {
     fn files_that_cant_be_used_start_over() {
         let dir = test_dir("unusable");
         let path = dir.join("detected.bin");
-        assert!(read(&path).is_empty(), "no file yet");
-        assert!(read(&dir).is_empty(), "not a file");
+        assert!(read(&path).unwrap().is_empty(), "no file yet");
 
         fs::write(&path, b"\xFF\xFF\xFF").unwrap();
-        assert!(read(&path).is_empty(), "not the format");
+        assert!(read(&path).unwrap().is_empty(), "not the format");
+        assert!(read(&path).unwrap().is_empty(), "copied once");
 
         let contents = Contents {
             version: VERSION + 1,
@@ -262,7 +329,46 @@ mod tests {
             }],
         };
         fs::write(&path, postcard::to_allocvec(&contents).unwrap()).unwrap();
-        assert!(read(&path).is_empty(), "another version");
+        assert!(read(&path).unwrap().is_empty(), "another version");
+        // Both are kept.
+        assert_eq!(
+            fs::read(dir.join("detected.bin.bak")).unwrap(),
+            b"\xFF\xFF\xFF"
+        );
+        assert_eq!(
+            fs::read(dir.join("detected.bin.bak2")).unwrap(),
+            fs::read(&path).unwrap()
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_cant_be_read_now_is_never_written_to() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = test_dir("in_use");
+        let path = dir.join("detected.bin");
+        fs::write(&path, "earlier cells").unwrap();
+        let in_use = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(read(&path).is_none());
+        drop(in_use);
+
+        let mut store = Store {
+            keep_file: true,
+            ..empty()
+        };
+        store.set(run(Slot::Normal, 7, 1), vec![CELL]);
+        assert_eq!(
+            store.cells(run(Slot::Normal, 7, 1)),
+            [CELL],
+            "until it closes"
+        );
+        assert!(store.save_to(&path), "nothing to try again");
+        assert_eq!(fs::read(&path).unwrap(), b"earlier cells");
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -102,13 +102,19 @@ impl HideDuplicates {
     /// While the map is open and shows tooltips, keeps the game from drawing its tooltip for the
     /// pickup under the mouse in the world (it does in this stage) until `show_world_tooltip`: it
     /// would show up on the map, next to the one for the icon under the mouse. Not if the map icons
-    /// were turned off: nothing would show a tooltip then.
+    /// were turned off, or can't show tooltips in this version of the game: nothing would show one.
     fn hide_world_tooltip(&mut self, game: &Game) {
         self.show_world_tooltip(game);
-        if !game.map_open() || !SHOW_TOOLTIPS.get() || self.grid.is_withdrawn() {
+        if !game.map_open()
+            || !SHOW_TOOLTIPS.get()
+            || !game.has_pickup_tooltips()
+            || self.grid.is_withdrawn()
+        {
             return;
         }
-        let tooltip = game.world_tooltip();
+        let Some(tooltip) = game.world_tooltip() else {
+            return;
+        };
         self.hidden_world_tooltip = Some((tooltip.active(), tooltip.alpha()));
         tooltip.set_active(false);
         tooltip.set_alpha(0.0);
@@ -118,7 +124,9 @@ impl HideDuplicates {
         let Some((active, alpha)) = self.hidden_world_tooltip.take() else {
             return;
         };
-        let tooltip = game.world_tooltip();
+        let Some(tooltip) = game.world_tooltip() else {
+            return;
+        };
         // Nothing should change it in between, but if something did, leave it be.
         if !tooltip.active() && tooltip.alpha().to_bits() == 0f32.to_bits() {
             tooltip.set_active(active);

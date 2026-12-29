@@ -132,13 +132,21 @@ in the game folder:
 - **There's no log:** the game didn't load the mod. Check that `primordialis_qol.dll` is right next to
   `primordialis.exe`, and that the launch option is exactly as above, quotes included. With Nucleus,
   check that the DLL is in `mods\primordialis_qol`, and that the mod is enabled.
-- **There's a log:** its last lines say what went wrong. If it says the mod is "not active" after a game
-  update, the mod needs an update too: check for a [new release](../../releases).
+- **There's a log:** open it with Notepad and look for `error`. If the mod is off, the log says why, and
+  what you can do about it step by step. After a game update, the mod often needs an update too: check for
+  a [new release](../../releases).
 
-**Reporting a problem.** Please [open an issue](../../issues) and attach `primordialis_qol.log`. If
-you've started the game again since (after a crash, say), attach `primordialis_qol.log.bak` instead:
-each start moves the last log there. The log shows where the game and the mod are installed (which can
-include your Windows user name), but nothing else about you or your PC.
+If the mod can't write in the game folder, the log is in your folder for temporary files instead: press
+Windows+R, enter `%TEMP%`, and look for `primordialis_qol.log` there.
+
+**Part of the mod doesn't work.** Look in the log for `warn` and `error` too: after a game update, the mod
+can turn off only the parts that don't work anymore, and the log says which.
+
+**Reporting a problem.** Please [open an issue](../../issues), say what happened, and attach
+`primordialis_qol.log`. If you've started the game again since (after a crash, say), attach
+`primordialis_qol.log.bak` instead: each start moves the last log there. The log shows which versions of
+the game, the mod and Windows you have, and where the game and the mod are installed (which can include
+your Windows user name), but nothing else about you or your PC.
 
 ## Uninstall
 

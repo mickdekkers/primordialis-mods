@@ -219,7 +219,11 @@ unsafe fn call_load_library(
         let mut exit_code = 0;
         GetExitCodeThread(thread.0, &mut exit_code);
         if exit_code == 0 {
-            Err(LoadError::Failed("the game couldn't load the DLL".into()))
+            Err(LoadError::Failed(
+                "the game couldn't load the DLL. If you just built it, try again: antivirus may still be \
+                 scanning it"
+                    .into(),
+            ))
         } else {
             Ok(())
         }

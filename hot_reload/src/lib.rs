@@ -15,8 +15,8 @@
 //! 3. The old copy is unloaded, and the new one hooks the game, a few milliseconds after the old one
 //!    let go. If it fails to, the previous build is started again.
 //!
-//! The mod writes its log, settings and symbol cache next to this DLL; this host logs to
-//! `primordialis_qol_hot_reload.log`.
+//! This host logs to `primordialis_qol_hot_reload.log`, next to this DLL. The mod keeps its own log,
+//! settings and other files in the game folder, and says there why a build didn't start.
 
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
@@ -24,14 +24,16 @@ use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::ptr;
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE, MAX_PATH, TRUE};
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::System::LibraryLoader::{
     DisableThreadLibraryCalls, GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryW,
 };
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::core::BOOL;
@@ -75,11 +77,15 @@ fn run(module: HMODULE) {
         log: File::create(dir.join(LOG_FILE)).ok(),
         generation: 0,
         running: None,
+        mod_log: mod_log(module_path(ptr::null_mut()).as_deref()),
         dir,
     };
     host.log(&format!(
-        "hot reload host running in process {}",
-        std::process::id()
+        "hot reload host running in process {}. The mod's own log, which says why a build doesn't start: {} \
+         (or in {}, if the mod can't write to the game folder)",
+        std::process::id(),
+        host.mod_log,
+        std::env::temp_dir().display()
     ));
 
     let standalone: Vec<u16> = format!("{MOD_NAME}.dll")
@@ -97,6 +103,12 @@ fn run(module: HMODULE) {
     host.remove_old_copies();
 
     let source = host.dir.join(format!("{MOD_NAME}.dll"));
+    if !source.exists() {
+        host.log(&format!(
+            "{} doesn't exist yet: waiting for it. Build the mod with `cargo build --release`.",
+            source.display()
+        ));
+    }
     let mut loaded_version = None;
     loop {
         let version = file_version(&source);
@@ -105,6 +117,15 @@ fn run(module: HMODULE) {
             host.swap_in(&source);
         }
         thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// Where the mod logs, given the path of the game's executable: in the game folder.
+fn mod_log(game_exe: Option<&Path>) -> String {
+    let name = format!("{MOD_NAME}.log");
+    match game_exe {
+        Some(exe) => exe.with_file_name(name).display().to_string(),
+        None => format!("{name} in the game folder"),
     }
 }
 
@@ -139,6 +160,8 @@ struct Build {
 
 struct Host {
     log: Option<File>,
+    /// Where the mod logs, to refer to.
+    mod_log: String,
     dir: PathBuf,
     generation: u32,
     running: Option<Build>,
@@ -149,11 +172,7 @@ impl Host {
         let Some(file) = self.log.as_mut() else {
             return;
         };
-        let seconds = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0);
-        let _ = writeln!(file, "[{seconds:.3}] {message}");
+        let _ = writeln!(file, "[{}] {message}", local_time());
         let _ = file.flush();
     }
 
@@ -188,7 +207,8 @@ impl Host {
         };
         if !self.prepare(&new) {
             self.log(&format!(
-                "build {generation}: cannot start it (see primordialis_qol.log), keeping the running build"
+                "build {generation}: it can't start, keeping the running build. {} says why.",
+                self.mod_log
             ));
             unload(new);
             return;
@@ -201,9 +221,9 @@ impl Host {
             // SAFETY: The copy's entry point, checked when loading it.
             if !unsafe { (old.stop)() } {
                 self.log(&format!(
-                    "build {generation}: build {} can't be stopped safely (see primordialis_qol.log), so it keeps \
-                     running and the new build is discarded. Rebuild to try again.",
-                    old.generation
+                    "build {generation}: build {} can't be stopped safely, so it keeps running and the \
+                     new build is discarded. Rebuild to try again. {} says why.",
+                    old.generation, self.mod_log
                 ));
                 unload(new);
                 self.running = previous;
@@ -227,7 +247,8 @@ impl Host {
             return;
         }
         self.log(&format!(
-            "build {generation}: failed to start (see primordialis_qol.log)"
+            "build {generation}: failed to start. {} says why.",
+            self.mod_log
         ));
         unload(new);
         let Some(old) = previous else { return };
@@ -243,13 +264,15 @@ impl Host {
             }
             Ok(copy) => {
                 self.log(&format!(
-                    "build {generation}: build {} failed to start again too",
-                    old.generation
+                    "build {generation}: build {} failed to start again too, so the game runs without the mod. \
+                     {} says why. Rebuild to try again.",
+                    old.generation, self.mod_log
                 ));
                 unload(copy);
             }
             Err(error) => self.log(&format!(
-                "build {generation}: cannot reload build {}: {error}",
+                "build {generation}: cannot reload build {}, so the game runs without the mod: {error}. \
+                 Rebuild to try again.",
                 old.generation
             )),
         }
@@ -351,6 +374,21 @@ unsafe fn export<T: Copy>(module: HMODULE, name: &std::ffi::CStr) -> Option<T> {
     Some(unsafe { std::mem::transmute_copy(&address) })
 }
 
+/// The time on the clock, written as in the mod's log, so that the two can be compared.
+fn local_time() -> String {
+    // SAFETY: `GetLocalTime` only writes the struct it's given, which is plain data.
+    let t = unsafe {
+        let mut t = std::mem::zeroed();
+        GetLocalTime(&mut t);
+        t
+    };
+    format!(
+        "{}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
+    )
+}
+
+/// The path of `module`, or of the game's executable when `module` is null.
 fn module_path(module: HMODULE) -> Option<PathBuf> {
     let mut buffer = vec![0u16; MAX_PATH as usize];
     loop {
@@ -365,5 +403,19 @@ fn module_path(module: HMODULE) -> Option<PathBuf> {
             return Some(PathBuf::from(String::from_utf16_lossy(&buffer)));
         }
         buffer.resize(buffer.len() * 2, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_mods_log_is_in_the_game_folder() {
+        let exe = Path::new(r"G:\Games\Primordialis\primordialis_avx.exe");
+        assert_eq!(
+            mod_log(Some(exe)),
+            r"G:\Games\Primordialis\primordialis_qol.log"
+        );
     }
 }

@@ -18,11 +18,13 @@ use std::sync::{Mutex, TryLockError};
 use crate::Result;
 use crate::feature::{Feature, Features};
 use crate::game::bindings::Bindings;
+use crate::game::bindings::Unavailable;
 use crate::game::menu;
 use crate::game::types::{Real2, Real3};
-use crate::game::{Frame, Game, MenuButton, Stage};
+use crate::game::{Frame, Game, MenuButton, Stage, USED_STAGES};
 use crate::hook::{Hook, Hooks, InFlight, Original};
 use crate::log;
+use crate::problem::{self, Problem};
 
 type RenderGame =
     unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, f32, *mut c_void);
@@ -48,6 +50,72 @@ struct Running {
 /// can be in a detour anymore.
 static RUNNING: AtomicPtr<Running> = AtomicPtr::new(ptr::null_mut());
 static LOGGED_FIRST_FRAME: AtomicBool = AtomicBool::new(false);
+
+/// Notes which stages the game goes through, to find out whether a game update renamed or removed one
+/// that's used: the mod would then run without doing anything, and without the log saying why.
+static STAGE_CHECK: Mutex<StageCheck> = Mutex::new(StageCheck {
+    done: false,
+    seen: Vec::new(),
+});
+
+struct StageCheck {
+    done: bool,
+    /// The stages' names, as the addresses of the game's string constants, and how often each began.
+    seen: Vec<(usize, u32)>,
+}
+
+/// Once a stage began this often, every stage the game always goes through began too. Stages are
+/// counted rather than calls of `render_game`, which the game makes several of per frame, most of
+/// them without any stages.
+const STAGE_CHECK_COUNT: u32 = 600;
+
+/// Notes that the stage named `name` began. Once that's enough to tell, logs the used stages that
+/// never did.
+fn check_stages(name: usize) {
+    let Ok(mut check) = STAGE_CHECK.try_lock() else {
+        return;
+    };
+    if check.done {
+        return;
+    }
+    let count = match check.seen.iter_mut().find(|(seen, _)| *seen == name) {
+        Some((_, count)) => {
+            *count += 1;
+            *count
+        }
+        None => {
+            check.seen.push((name, 1));
+            1
+        }
+    };
+    if count < STAGE_CHECK_COUNT {
+        return;
+    }
+    check.done = true;
+    let seen: Vec<&CStr> = std::mem::take(&mut check.seen)
+        .into_iter()
+        // SAFETY: Stage names are NUL-terminated string literals.
+        .map(|(name, _)| unsafe { CStr::from_ptr(name as *const c_char) })
+        .collect();
+    drop(check);
+    problem::report_unavailable(&missing_stages(&seen));
+}
+
+fn missing_stages(seen: &[&CStr]) -> Vec<Unavailable> {
+    USED_STAGES
+        .into_iter()
+        .filter(|(stage, _)| !seen.contains(&stage.name()))
+        .map(|(stage, effect)| Unavailable {
+            name: "rendering stage",
+            effect,
+            error: format!(
+                "the game never began {:?}, only {seen:?}, by the time one of them began \
+                 {STAGE_CHECK_COUNT} times",
+                stage.name()
+            ),
+        })
+        .collect()
+}
 
 /// The frame being rendered on this thread.
 #[derive(Clone, Copy)]
@@ -86,10 +154,30 @@ thread_local! {
 
 /// Hooks the game, and starts calling `features`. Makes no assumptions about what the game is doing:
 /// until the next frame starts, features aren't called.
-pub fn start(bindings: Bindings, features: Features) -> Result<()> {
+pub fn start(bindings: Bindings, features: Features) -> std::result::Result<(), Problem> {
     if !RUNNING.load(Ordering::Acquire).is_null() {
-        return Err("already running".into());
+        return Err(Problem::from("already running".to_owned()));
     }
+    let hooks = create_hooks(&bindings)?;
+    let running = Box::into_raw(Box::new(Running {
+        bindings,
+        features: Mutex::new(features),
+        hooks,
+    }));
+    RUNNING.store(running, Ordering::Release);
+    // SAFETY: Valid until freed below or by `stop`.
+    if let Err(error) = unsafe { &*running }.hooks.enable() {
+        // Never enabled (or rolled back while paused), so no thread can be in a detour.
+        RUNNING.store(ptr::null_mut(), Ordering::Release);
+        // SAFETY: Allocated above, and nothing refers to it anymore.
+        drop(unsafe { Box::from_raw(running) });
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Creates the hooks, without enabling them yet.
+pub(crate) fn create_hooks(bindings: &Bindings) -> std::result::Result<Hooks, Problem> {
     // SAFETY: The addresses come from the game's own symbols, and the detours' signatures match the
     // game's declarations: `void render_game(render_context*, render_context*, user_input*,
     // recording_buffer*, float, window_t*)`, `void begin_trace_stage(char*)` and `do_text_button`
@@ -121,22 +209,7 @@ pub fn start(bindings: Bindings, features: Features) -> Result<()> {
             )
         });
     }
-    let hooks = Hooks::new(hooks)?;
-    let running = Box::into_raw(Box::new(Running {
-        bindings,
-        features: Mutex::new(features),
-        hooks,
-    }));
-    RUNNING.store(running, Ordering::Release);
-    // SAFETY: Valid until freed below or by `stop`.
-    if let Err(error) = unsafe { &*running }.hooks.enable() {
-        // Never enabled (or rolled back while paused), so no thread can be in a detour.
-        RUNNING.store(ptr::null_mut(), Ordering::Release);
-        // SAFETY: Allocated above, and nothing refers to it anymore.
-        drop(unsafe { Box::from_raw(running) });
-        return Err(error);
-    }
-    Ok(())
+    Hooks::new(hooks)
 }
 
 /// Undoes the features' changes and removes the hooks, once no thread is inside the mod. Afterwards,
@@ -223,6 +296,7 @@ extern "C" fn begin_trace_stage(name: *const c_char) {
         ..frame
     });
     if !name.is_null() {
+        check_stages(name as usize);
         // SAFETY: Stage names are NUL-terminated string literals.
         let stage = Stage::new(unsafe { CStr::from_ptr(name) });
         dispatch(frame, |feature, frame| feature.stage_begin(frame, stage));
@@ -324,4 +398,20 @@ fn dispatch(state: FrameState, mut event: impl FnMut(&mut dyn Feature, &Frame)) 
         |feature| feature.revert(frame.game()),
     );
     DISPATCHING.set(false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn used_stages_that_never_begin_are_missing() {
+        let all = [c"physics", c"menus", c"cell pickups"];
+        assert_eq!(missing_stages(&all), []);
+        let missing = missing_stages(&all[..2]);
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].error.contains(r#"never began "cell pickups""#));
+        assert!(missing[0].error.contains(r#"only ["physics", "menus"]"#));
+        assert_eq!(missing_stages(&[]).len(), USED_STAGES.len());
+    }
 }

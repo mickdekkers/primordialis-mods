@@ -198,7 +198,8 @@ pub(crate) fn start_watching() {
     match spawned {
         Ok(thread) => *watcher = Some(Watcher { thread, stop }),
         Err(error) => log::warn(&format!(
-            "cannot watch the settings file for changes: {error}"
+            "changes to the settings file only apply once the game is started again: cannot watch it \
+             for changes: {error}"
         )),
     }
 }
@@ -278,17 +279,14 @@ fn load(file: &File) -> bool {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => {
-            log::warn(&format!("cannot read {}: {error}", path.display()));
+            log::warn(&cannot_read(path, &error));
             return false;
         }
     };
     let present = match apply(&text, &file.settings) {
         Ok(present) => present,
         Err(error) => {
-            log::warn(&format!(
-                "{} is not valid TOML, keeping the current settings: {error}",
-                path.display()
-            ));
+            log::warn(&invalid(path, &error));
             return false;
         }
     };
@@ -296,12 +294,66 @@ fn load(file: &File) -> bool {
         match fs::write(path, completed) {
             Ok(()) => log::info(&format!("added missing settings to {}", path.display())),
             Err(error) => log::warn(&format!(
-                "cannot add missing settings to {}: {error}",
+                "cannot add missing settings to {}: {error}. The mod works without them there, and uses \
+                 their default values.",
                 path.display()
             )),
         }
     }
     true
+}
+
+/// Explains that the settings file can't be read.
+fn cannot_read(path: &Path, error: &std::io::Error) -> String {
+    let fix = if error.kind() == std::io::ErrorKind::InvalidData {
+        "Open the file with Notepad, choose File > Save As, and save it with the encoding UTF-8: the mod \
+         then reads it again."
+    } else {
+        "Close other programs that may have the file open, then restart the game."
+    };
+    format!(
+        "cannot read the settings, so they stay as they were (the defaults, if the game just started): \
+         {error}\n{fix}\nThe file: {}",
+        path.display()
+    )
+}
+
+/// Explains what is wrong with the settings file, in which line (which `error` says), and how to fix
+/// it.
+fn invalid(path: &Path, error: &toml::de::Error) -> String {
+    format!(
+        "there's a mistake in the settings file, so the settings stay as they were (the defaults, if the \
+         game just started):\n{}\n\
+         To fix it, open the file with Notepad, correct that line and save. Each setting is on a line of its \
+         own, like `name = true` or `name = false`.\n\
+         Or rename the file: the mod then makes a new one with the default settings.\n\
+         The file: {}",
+        error.to_string().trim_end(),
+        path.display()
+    )
+}
+
+/// Explains the settings among `keys`, the file's, that the mod doesn't know, if there are any.
+fn unknown<'a>(
+    keys: impl Iterator<Item = &'a str>,
+    settings: &[&'static dyn Setting],
+) -> Option<String> {
+    let known = |key: &str| settings.iter().any(|setting| setting.name() == key);
+    let unknown: Vec<String> = keys
+        .filter(|key| !known(key))
+        .map(|key| format!("`{key}`"))
+        .collect();
+    if unknown.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = settings.iter().map(|setting| setting.name()).collect();
+    Some(format!(
+        "the settings file has settings this version of the mod doesn't have, which it ignores: {}. That's \
+         harmless, they're most likely from another version. If you added one yourself, check its spelling: \
+         the settings are {}.",
+        unknown.join(", "),
+        names.join(", ")
+    ))
 }
 
 /// Sets `settings` from `text`: those it doesn't set (or sets to an invalid value) get their default.
@@ -313,27 +365,28 @@ fn apply(
     // `DeTable` is the `toml` crate's serde-free document parser.
     let table = DeTable::parse(text)?;
     let table = table.get_ref();
-    for key in table.keys() {
-        let key: &str = key.get_ref();
-        if !settings.iter().any(|setting| setting.name() == key) {
-            log::warn(&format!("unknown setting `{key}`, ignoring it"));
-        }
+    let keys = table.keys().map(|key| key.get_ref().as_ref());
+    if let Some(warning) = unknown(keys, settings) {
+        log::warn(&warning);
     }
     let mut present = Vec::new();
     for setting in settings {
         let value = table
             .iter()
             .find(|(key, _)| *key.get_ref() == setting.name())
-            .map(|(_, value)| value.get_ref());
+            .map(|(_, value)| value);
         let Some(value) = value else {
             setting.reset();
             continue;
         };
         present.push(setting.name());
-        if let Err(expected) = setting.set(&Value::from_toml(value)) {
+        if let Err(expected) = setting.set(&Value::from_toml(value.get_ref())) {
             log::warn(&format!(
-                "`{}` must be {expected}, using the default",
-                setting.name()
+                "the setting `{}` is {}, but must be {expected}: using the default ({}) until that's fixed in \
+                 the settings file",
+                setting.name(),
+                text.get(value.span()).unwrap_or("something else"),
+                setting.default_toml()
             ));
             setting.reset();
         }
@@ -432,6 +485,33 @@ mod tests {
         A.set(&Value::Bool(false)).unwrap();
         assert!(apply("a = ", &settings).is_err());
         assert!(!A.get(), "invalid TOML changes nothing");
+    }
+
+    #[test]
+    fn a_mistake_in_the_file_is_explained_with_its_line() {
+        static A: Toggle = Toggle::new("a", true, "A.");
+        let error = apply("# mine\na = yes\n", &[&A]).unwrap_err();
+        let message = invalid(Path::new("my_mod.toml"), &error);
+        for part in ["line 2", "a = yes", "Notepad", "my_mod.toml"] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+    }
+
+    #[test]
+    fn unreadable_files_are_explained() {
+        let message = |kind| cannot_read(Path::new("my_mod.toml"), &std::io::Error::from(kind));
+        assert!(message(std::io::ErrorKind::InvalidData).contains("UTF-8"));
+        assert!(!message(std::io::ErrorKind::PermissionDenied).contains("UTF-8"));
+    }
+
+    #[test]
+    fn unknown_settings_are_named_and_harmless() {
+        static A: Toggle = Toggle::new("a", true, "A.");
+        assert_eq!(unknown(["a"].into_iter(), &[&A]), None);
+        let warning = unknown(["old", "a", "older"].into_iter(), &[&A]).unwrap();
+        assert!(warning.contains("ignores: `old`, `older`. "), "{warning}");
+        assert!(warning.contains("harmless"), "{warning}");
+        assert!(warning.contains("the settings are a."), "{warning}");
     }
 
     #[test]

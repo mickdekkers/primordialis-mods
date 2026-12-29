@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::io;
 use std::mem::size_of;
 use std::path::Path;
 use std::ptr;
@@ -14,15 +15,16 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     IMAGEHLP_MODULEW64, IMAGEHLP_SYMBOL_TYPE_INFO, SYMBOL_INFOW, SYMOPT_FAIL_CRITICAL_ERRORS,
     SYMOPT_IGNORE_NT_SYMPATH, SYMOPT_NO_PROMPTS, SYMOPT_UNDNAME, SymCleanup, SymEnumSymbolsW,
     SymFromNameW, SymGetModuleInfoW64, SymGetTypeFromNameW, SymGetTypeInfo, SymInitializeW,
-    SymLoadModuleExW, SymPdb, SymSetOptions, SymSetScopeFromAddr, TI_FINDCHILDREN,
-    TI_GET_BITPOSITION, TI_GET_CHILDRENCOUNT, TI_GET_LENGTH, TI_GET_OFFSET, TI_GET_SYMNAME,
-    TI_GET_SYMTAG, TI_GET_TYPEID,
+    SymLoadModuleExW, SymPdb, SymSetOptions, SymSetScopeFromAddr, TI_FINDCHILDREN, TI_GET_BASETYPE,
+    TI_GET_BITPOSITION, TI_GET_CHILDRENCOUNT, TI_GET_COUNT, TI_GET_LENGTH, TI_GET_OFFSET,
+    TI_GET_SYMNAME, TI_GET_SYMTAG, TI_GET_TYPEID,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::core::BOOL;
 
 use super::pdb::{self, CodeView};
-use crate::{Result, log};
+use crate::problem::{Problem, ProblemKind};
+use crate::{Result, log, module};
 
 /// DbgHelp identifies sessions by a caller-chosen handle, which "need not be a process handle".
 /// Using our own value keeps our session separate from the game's crash handler, which also uses
@@ -35,6 +37,10 @@ const SYM_TAG_FUNCTION: u32 = 5;
 const SYM_TAG_DATA: u32 = 7;
 /// User-defined type: a struct, class or union.
 const SYM_TAG_UDT: u32 = 11;
+const SYM_TAG_FUNCTION_TYPE: u32 = 13;
+const SYM_TAG_POINTER_TYPE: u32 = 14;
+const SYM_TAG_ARRAY_TYPE: u32 = 15;
+const SYM_TAG_BASE_TYPE: u32 = 16;
 const SYM_TAG_TYPEDEF: u32 = 17;
 
 /// An open DbgHelp session with the game's PDB loaded at the executable's actual base address, so
@@ -53,6 +59,8 @@ pub struct Field {
     pub offset: usize,
     /// The size of the field's type, in bytes.
     pub size: usize,
+    /// The field's type, as C writes it, for error messages.
+    pub type_name: String,
     /// For bitfields: the position of the lowest bit, and the number of bits.
     pub bits: Option<(u32, u64)>,
 }
@@ -61,9 +69,41 @@ pub struct TypeLayout {
     pub name: String,
     pub size: usize,
     fields: HashMap<String, Field>,
+    /// Why there's no such type, for a `missing` one.
+    missing: Option<String>,
 }
 
 impl TypeLayout {
+    /// Stands in for a type that couldn't be looked up, so that what else is wrong can still be
+    /// found: looking up any of its fields fails with the same `error`.
+    pub fn missing(name: &str, error: String) -> Self {
+        TypeLayout {
+            name: name.to_owned(),
+            size: 0,
+            fields: HashMap::new(),
+            missing: Some(error),
+        }
+    }
+
+    /// The whole struct, for error messages: its size, and each field's offset, type and size.
+    pub fn describe(&self) -> String {
+        let mut fields: Vec<_> = self.fields.iter().collect();
+        fields.sort_by_key(|(name, field)| (field.offset, field.bits, *name));
+        let fields: Vec<String> = fields
+            .into_iter()
+            .map(|(name, field)| {
+                let bits = field.bits.map_or(String::new(), |(position, count)| {
+                    format!(", {count} bits from bit {position}")
+                });
+                format!(
+                    "{:#x} {name}: {} ({} bytes{bits})",
+                    field.offset, field.type_name, field.size
+                )
+            })
+            .collect();
+        format!("{} bytes {{ {} }}", self.size, fields.join(", "))
+    }
+
     pub fn offset(&self, field: &str) -> Result<usize> {
         let info = self.field(field)?;
         if info.bits.is_some() {
@@ -79,8 +119,9 @@ impl TypeLayout {
         let actual = self.field(field)?.size;
         if actual != size {
             return Err(format!(
-                "{}.{field} is {actual} bytes, expected {size}",
-                self.name
+                "{}.{field} is a {} of {actual} bytes, expected {size} bytes",
+                self.name,
+                self.field(field)?.type_name
             ));
         }
         Ok(offset)
@@ -96,11 +137,17 @@ impl TypeLayout {
         let info = self.field(field)?;
         match info.bits {
             Some((position, 1)) => Ok((info.offset, position)),
-            _ => Err(format!("{}.{field} is no longer a one-bit flag", self.name)),
+            _ => Err(format!(
+                "{}.{field} is no longer a one-bit flag, but a {} of {} bytes",
+                self.name, info.type_name, info.size
+            )),
         }
     }
 
     fn field(&self, field: &str) -> Result<&Field> {
+        if let Some(error) = &self.missing {
+            return Err(error.clone());
+        }
         self.fields
             .get(field)
             .ok_or_else(|| format!("struct {} has no field `{field}`", self.name))
@@ -108,10 +155,17 @@ impl TypeLayout {
 }
 
 /// Finds and loads the PDB matching the running game executable.
-pub fn load(game_dir: &Path, cache_dir: &Path) -> Result<Symbols> {
+pub fn load(game_dir: &Path, cache_dir: &Path) -> std::result::Result<Symbols, Problem> {
     // SAFETY: A null name returns the handle of the executable, which stays loaded for the process
     // lifetime and is a mapped PE image.
     unsafe { load_for_image(GetModuleHandleW(ptr::null()) as usize, game_dir, cache_dir) }
+}
+
+/// The file name and ID of the PDB the running game executable was built with.
+pub fn expected_pdb() -> Result<String> {
+    // SAFETY: As in `load`.
+    let (codeview, _) = unsafe { pdb::read_codeview(GetModuleHandleW(ptr::null()) as usize)? };
+    Ok(format!("{} {}", codeview.pdb_name, codeview.id()))
 }
 
 /// Finds and loads the PDB matching the executable image mapped at `base`.
@@ -120,21 +174,20 @@ pub fn load(game_dir: &Path, cache_dir: &Path) -> Result<Symbols> {
 ///
 /// `base` must point to a PE image mapped by the Windows loader, which stays mapped while the
 /// returned `Symbols` is used.
-pub unsafe fn load_for_image(base: usize, game_dir: &Path, cache_dir: &Path) -> Result<Symbols> {
+pub unsafe fn load_for_image(
+    base: usize,
+    game_dir: &Path,
+    cache_dir: &Path,
+) -> std::result::Result<Symbols, Problem> {
     let started = Instant::now();
     // SAFETY: Forwarded from the caller.
-    let (codeview, image_size) = unsafe { pdb::read_codeview(base)? };
+    let (codeview, image_size) = unsafe { pdb::read_codeview(base) }
+        .map_err(|error| Problem::new(ProblemKind::GameChanged, error))?;
+    let symbols = pdb::open_cached(game_dir, cache_dir, &codeview, |path| {
+        Symbols::open(path, base, image_size, &codeview)
+    })?;
     log::info(&format!(
-        "game executable expects {} ({})",
-        codeview.pdb_name,
-        codeview.id()
-    ));
-
-    let pdb_path = pdb::extract(game_dir, cache_dir, &codeview)?;
-    let symbols = Symbols::open(&pdb_path, base, image_size, &codeview)?;
-    log::info(&format!(
-        "loaded symbols from {} in {:.0?}",
-        pdb_path.display(),
+        "loaded the game's symbols in {:.0?}",
         started.elapsed()
     ));
     Ok(symbols)
@@ -162,7 +215,20 @@ impl SymbolInfo {
 }
 
 impl Symbols {
-    fn open(pdb_path: &Path, base: usize, image_size: u32, codeview: &CodeView) -> Result<Self> {
+    fn open(
+        pdb_path: &Path,
+        base: usize,
+        image_size: u32,
+        codeview: &CodeView,
+    ) -> std::result::Result<Self, Problem> {
+        // Which DbgHelp it is matters: a program can come with its own, older one.
+        let failed = |kind, what: &str| {
+            let error = io::Error::last_os_error();
+            let dbghelp = module::loaded("dbghelp.dll")
+                .and_then(|module| module::path(module).ok())
+                .map_or("dbghelp.dll".into(), |path| path.display().to_string());
+            Problem::new(kind, format!("{what}: {error} (using {dbghelp})"))
+        };
         // Search only the PDB's own directory. With no search path, DbgHelp would also use
         // `_NT_SYMBOL_PATH`, which on a developer's PC often names a symbol server, so it could go
         // online. The mod never should.
@@ -176,7 +242,7 @@ impl Symbols {
                     | SYMOPT_IGNORE_NT_SYMPATH,
             );
             if SymInitializeW(SESSION, search_path.as_ptr(), 0) == 0 {
-                return Err("SymInitializeW failed".into());
+                return Err(failed(ProblemKind::Unexpected, "SymInitializeW failed"));
             }
             let symbols = Symbols { base: base as u64 };
             let path = wide(&pdb_path.to_string_lossy());
@@ -191,23 +257,44 @@ impl Symbols {
                 0,
             );
             if loaded == 0 {
-                return Err(format!("DbgHelp could not load {}", pdb_path.display()));
+                return Err(failed(
+                    ProblemKind::Unexpected,
+                    &format!("DbgHelp could not load {}", pdb_path.display()),
+                ));
             }
 
             let mut module: IMAGEHLP_MODULEW64 = std::mem::zeroed();
             module.SizeOfStruct = size_of::<IMAGEHLP_MODULEW64>() as u32;
             if SymGetModuleInfoW64(SESSION, base as u64, &mut module) == 0 {
-                return Err("SymGetModuleInfoW64 failed".into());
+                return Err(failed(
+                    ProblemKind::Unexpected,
+                    "SymGetModuleInfoW64 failed",
+                ));
             }
-            let signature: [u8; 16] = std::mem::transmute(module.PdbSig70);
-            if module.SymType != SymPdb
-                || signature != codeview.guid
-                || module.PdbAge != codeview.age
-            {
-                return Err(format!(
-                    "{} does not match the running game executable (expected {})",
-                    pdb_path.display(),
-                    codeview.id()
+            if module.SymType != SymPdb {
+                return Err(Problem::new(
+                    ProblemKind::Unexpected,
+                    format!(
+                        "DbgHelp found no symbols in {} (symbol type {})",
+                        pdb_path.display(),
+                        module.SymType
+                    ),
+                ));
+            }
+            let found = CodeView {
+                guid: std::mem::transmute::<windows_sys::core::GUID, [u8; 16]>(module.PdbSig70),
+                age: module.PdbAge,
+                pdb_name: codeview.pdb_name.clone(),
+            };
+            if found.id() != codeview.id() {
+                return Err(Problem::new(
+                    ProblemKind::SymbolsMismatched,
+                    format!(
+                        "{} is {}, but the running game executable was built with {}",
+                        pdb_path.display(),
+                        found.id(),
+                        codeview.id()
+                    ),
                 ));
             }
             Ok(symbols)
@@ -219,43 +306,118 @@ impl Symbols {
         Ok(self.find_global(name)?.address as usize)
     }
 
-    /// Address of the global function `name` that takes `params` parameters. C++ overloads share a
-    /// name, and `address` would pick one of them arbitrarily; the parameter count tells them apart
-    /// (and checks that a function without overloads still has the signature we call it with).
-    pub fn function(&self, name: &str, params: usize) -> Result<usize> {
+    /// Address of the global function `name` whose type is `signature`, written as
+    /// `return_type (type, type)`, e.g. `void (render_context*, int)`. Calling or hooking a function
+    /// whose parameters changed would crash the game, so they all have to match, except that `void*`
+    /// stands for any pointer: use it for those only passed along. This also tells C++ overloads,
+    /// which share a name, apart (`address` would pick one of them arbitrarily).
+    pub fn function(&self, name: &str, signature: &str) -> Result<usize> {
         let mut found = self
             .enumerate(self.base, name, Some(SYM_TAG_FUNCTION))
             .ok_or_else(|| format!("cannot enumerate the functions named `{name}`"))?;
         found.sort_by_key(|found| found.address);
         found.dedup_by_key(|found| found.address);
-        let mut matching = Vec::new();
-        for found in &found {
-            // A function's type is its signature, whose children are its parameters.
-            let mut count = 0u32;
-            self.type_info(found.type_id, TI_GET_CHILDRENCOUNT, &mut count)
-                .ok_or_else(|| format!("cannot get the parameters of `{name}`"))?;
-            if count as usize == params {
-                matching.push(*found);
-            }
-        }
-        match matching[..] {
-            [found] => {
+        let signatures: Vec<String> = found
+            .iter()
+            .map(|found| self.describe_type(found.type_id))
+            .collect();
+        let mut matching = found
+            .iter()
+            .zip(&signatures)
+            .filter(|(_, actual)| signature_matches(signature, actual));
+        match (matching.next(), matching.next()) {
+            (Some((found, _)), None) => {
                 self.check_address(name, found.address)?;
                 Ok(found.address as usize)
             }
-            [] if found.is_empty() => Err(format!("function `{name}` not found")),
-            [] => Err(format!(
-                "no function `{name}` takes {params} parameters anymore"
+            (Some(_), Some(_)) => Err(format!(
+                "several functions `{name}` have the signature `{signature}`"
             )),
-            _ => Err(format!(
-                "several functions `{name}` take {params} parameters"
+            (None, _) if found.is_empty() => Err(format!("function `{name}` not found")),
+            (None, _) => Err(format!(
+                "function `{name}` has a different signature:\nexpected {signature}\nfound    {}",
+                signatures.join("\nand      ")
             )),
         }
+    }
+
+    /// A type as C writes it, e.g. `cell_pickup*` or `void (int, real_2)`.
+    fn describe_type(&self, type_id: u32) -> String {
+        self.describe_type_within(type_id, 8)
+            .unwrap_or_else(|| "unknown type".to_owned())
+    }
+
+    /// `depth` is how many types it may be made of, one inside the other.
+    fn describe_type_within(&self, type_id: u32, depth: u32) -> Option<String> {
+        let depth = depth.checked_sub(1)?;
+        let inner = |request| {
+            let mut inner = 0u32;
+            self.type_info(type_id, request, &mut inner)?;
+            Some(inner)
+        };
+        let named_inner = || self.describe_type_within(inner(TI_GET_TYPEID)?, depth);
+        match inner(TI_GET_SYMTAG)? {
+            SYM_TAG_POINTER_TYPE => Some(format!("{}*", named_inner()?)),
+            SYM_TAG_ARRAY_TYPE => Some(format!("{}[{}]", named_inner()?, inner(TI_GET_COUNT)?)),
+            SYM_TAG_BASE_TYPE => {
+                let size = self.type_length(type_id).unwrap_or(0);
+                Some(base_type_name(inner(TI_GET_BASETYPE)?, size))
+            }
+            SYM_TAG_FUNCTION_TYPE => {
+                // A function type's children are its parameters, which each have a type.
+                let mut params = Vec::new();
+                for param in self.children(type_id)? {
+                    let mut param_type = 0u32;
+                    self.type_info(param, TI_GET_TYPEID, &mut param_type)?;
+                    params.push(self.describe_type_within(param_type, depth)?);
+                }
+                Some(format!("{} ({})", named_inner()?, params.join(", ")))
+            }
+            // Structs, enums and typedefs have a name.
+            _ => self.type_name(type_id),
+        }
+    }
+
+    /// The parts of a type: a struct's members, or a function type's parameters.
+    fn children(&self, type_id: u32) -> Option<Vec<u32>> {
+        let mut count = 0u32;
+        self.type_info(type_id, TI_GET_CHILDRENCOUNT, &mut count)?;
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        // TI_FINDCHILDREN_PARAMS is { Count, Start, ChildId[Count] }.
+        let mut children = vec![0u32; 2 + count as usize];
+        children[0] = count;
+        self.type_info(type_id, TI_FINDCHILDREN, children.as_mut_ptr())?;
+        Some(children.split_off(2))
     }
 
     /// Size of a global variable, in bytes.
     pub fn variable_size(&self, name: &str) -> Result<usize> {
         self.type_length(self.find_global(name)?.type_id)
+    }
+
+    /// The text a global `char*` points at, if that's a string constant in the game's executable: one
+    /// that isn't set yet, or was allocated, may not be valid.
+    pub fn text(&self, name: &str) -> Option<String> {
+        /// Longer than any the mod is after: whatever has no end by then isn't text.
+        const MAX_LENGTH: usize = 128;
+        let variable = self.find_global(name).ok()?;
+        if self.type_length(variable.type_id).ok()? != size_of::<usize>() {
+            return None;
+        }
+        // SAFETY: A pointer-sized global of the game.
+        let text: usize = unsafe { ptr::read_unaligned(variable.address as *const usize) };
+        let in_game = |address| {
+            module::containing(address).is_some_and(|module| module as usize as u64 == self.base)
+        };
+        if !in_game(text) || !in_game(text + MAX_LENGTH) {
+            return None;
+        }
+        // SAFETY: Inside the game's image, which is mapped as a whole.
+        let bytes = unsafe { std::slice::from_raw_parts(text as *const u8, MAX_LENGTH) };
+        let text = std::ffi::CStr::from_bytes_until_nul(bytes).ok()?;
+        Some(text.to_string_lossy().into_owned())
     }
 
     /// Address and size of a `static` variable declared inside `function`.
@@ -379,17 +541,12 @@ impl Symbols {
         let type_id = self.resolve_typedefs(symbol.info.TypeIndex, type_name)?;
         let size = self.type_length(type_id)?;
 
-        let mut count = 0u32;
-        self.type_info(type_id, TI_GET_CHILDRENCOUNT, &mut count)
-            .ok_or_else(|| format!("cannot enumerate members of `{type_name}`"))?;
-        // TI_FINDCHILDREN_PARAMS is { Count, Start, ChildId[Count] }.
-        let mut children = vec![0u32; 2 + count as usize];
-        children[0] = count;
-        self.type_info(type_id, TI_FINDCHILDREN, children.as_mut_ptr())
+        let children = self
+            .children(type_id)
             .ok_or_else(|| format!("cannot enumerate members of `{type_name}`"))?;
 
         let mut fields = HashMap::new();
-        for &child in &children[2..] {
+        for child in children {
             let mut tag = 0u32;
             if self.type_info(child, TI_GET_SYMTAG, &mut tag).is_none() || tag != SYM_TAG_DATA {
                 continue;
@@ -408,16 +565,20 @@ impl Symbols {
                 None => None,
             };
             let mut field_type = 0u32;
-            let size = match self.type_info(child, TI_GET_TYPEID, &mut field_type) {
-                Some(()) => self.type_length(field_type)?,
+            let (size, type_name) = match self.type_info(child, TI_GET_TYPEID, &mut field_type) {
+                Some(()) => (
+                    self.type_length(field_type)?,
+                    self.describe_type(field_type),
+                ),
                 // Unknown: no size check can pass.
-                None => 0,
+                None => (0, "unknown type".to_owned()),
             };
             fields.insert(
                 name,
                 Field {
                     offset: offset as usize,
                     size,
+                    type_name,
                     bits,
                 },
             );
@@ -426,6 +587,7 @@ impl Symbols {
             name: type_name.to_owned(),
             size,
             fields,
+            missing: None,
         })
     }
 
@@ -483,6 +645,51 @@ impl Symbols {
     }
 }
 
+/// Whether a function of type `actual` can be called as one of type `expected`: they're the same,
+/// except that `void*` in `expected` stands for any pointer.
+fn signature_matches(expected: &str, actual: &str) -> bool {
+    fn parts(signature: &str) -> Option<(&str, Vec<&str>)> {
+        let (returns, params) = signature.split_once(" (")?;
+        let params = params.strip_suffix(')')?;
+        let params = if params.is_empty() {
+            Vec::new()
+        } else {
+            params.split(", ").collect()
+        };
+        Some((returns, params))
+    }
+    let same = |expected: &str, actual: &str| {
+        expected == actual || (expected == "void*" && actual.ends_with('*'))
+    };
+    let (Some((expected_returns, expected)), Some((returns, actual))) =
+        (parts(expected), parts(actual))
+    else {
+        return false;
+    };
+    same(expected_returns, returns)
+        && expected.len() == actual.len()
+        && expected
+            .iter()
+            .zip(actual)
+            .all(|(expected, actual)| same(expected, actual))
+}
+
+/// The C name of a basic type, from its kind (`BasicType` in DIA) and size in bytes.
+fn base_type_name(kind: u32, size: usize) -> String {
+    match (kind, size) {
+        (1, _) => "void".to_owned(),
+        (2, 1) => "char".to_owned(),
+        (6 | 13, 4) => "int".to_owned(),
+        (7 | 14, 4) => "unsigned int".to_owned(),
+        (8, 4) => "float".to_owned(),
+        (8, 8) => "double".to_owned(),
+        (10, 1) => "bool".to_owned(),
+        (6 | 13, _) => format!("int{}", size * 8),
+        (7 | 14, _) => format!("uint{}", size * 8),
+        _ => format!("basic type {kind} of {size} bytes"),
+    }
+}
+
 impl Drop for Symbols {
     fn drop(&mut self) {
         // SAFETY: Closes the session opened in `open`.
@@ -495,7 +702,12 @@ mod tests {
     use super::*;
 
     fn layout() -> TypeLayout {
-        let field = |offset, size, bits| Field { offset, size, bits };
+        let field = |offset, size, bits| Field {
+            offset,
+            size,
+            type_name: "int".into(),
+            bits,
+        };
         TypeLayout {
             name: "thing".into(),
             size: 16,
@@ -504,6 +716,7 @@ mod tests {
                 ("on".to_owned(), field(8, 4, Some((3, 1)))),
                 ("mode".to_owned(), field(8, 4, Some((4, 2)))),
             ]),
+            missing: None,
         }
     }
 
@@ -526,6 +739,73 @@ mod tests {
         assert!(layout.flag("mode").is_err(), "two bits");
         assert!(layout.flag("count").is_err(), "not a bitfield");
         assert!(layout.flag("missing").is_err());
+    }
+
+    #[test]
+    fn a_missing_types_fields_fail_with_why_its_missing() {
+        let missing = TypeLayout::missing("thing", "type `thing` not found".into());
+        let error = Err("type `thing` not found".to_owned());
+        assert_eq!(missing.offset("count"), error);
+        assert_eq!(missing.flag("on").map(|_| 0), error);
+    }
+
+    #[test]
+    fn layouts_are_described_in_memory_order() {
+        assert_eq!(
+            layout().describe(),
+            "16 bytes { 0x4 count: int (4 bytes), 0x8 on: int (4 bytes, 1 bits from bit 3), \
+             0x8 mode: int (4 bytes, 2 bits from bit 4) }"
+        );
+    }
+
+    #[test]
+    fn signatures_must_match_except_for_any_pointer() {
+        let actual = "void (map_t*, real_2, bool)";
+        assert!(signature_matches(actual, actual));
+        assert!(signature_matches("void (void*, real_2, bool)", actual));
+        for changed in [
+            "void (map_t*, real_2)",
+            "void (map_t*, real_2, bool, int)",
+            "void (map_t*, real_3, bool)",
+            "void (world*, real_2, bool)",
+            "void (map_t*, void*, bool)",
+            "int (map_t*, real_2, bool)",
+            "void ()",
+            "unknown type",
+        ] {
+            assert!(!signature_matches(changed, actual), "{changed}");
+        }
+        assert!(signature_matches("void ()", "void ()"));
+        assert!(!signature_matches("void ()", "void (int)"));
+        assert!(!signature_matches("unknown type", "unknown type"));
+    }
+
+    #[test]
+    fn basic_types_are_named_as_in_c() {
+        let names = [
+            (1, 0),
+            (2, 1),
+            (6, 4),
+            (13, 4),
+            (7, 4),
+            (8, 4),
+            (8, 8),
+            (10, 1),
+            (6, 8),
+        ]
+        .map(|(kind, size)| base_type_name(kind, size));
+        let expected = [
+            "void",
+            "char",
+            "int",
+            "int",
+            "unsigned int",
+            "float",
+            "double",
+            "bool",
+            "int64",
+        ];
+        assert_eq!(names, expected);
     }
 
     #[test]

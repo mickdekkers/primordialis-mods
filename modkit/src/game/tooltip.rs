@@ -3,6 +3,7 @@
 
 use std::ffi::c_void;
 
+use super::bindings::{PickupTooltipBindings, WorldTooltipBindings};
 use super::render::Frame;
 use super::types::{Real2, TooltipState, TranslationInfo};
 use super::world::{Material, Pickup};
@@ -60,18 +61,29 @@ impl PickupTooltip {
     }
 }
 
+impl Game<'_> {
+    /// Whether `Frame::draw_pickup_tooltip` can draw anything: this version of the game has what it
+    /// needs as expected.
+    pub fn has_pickup_tooltips(&self) -> bool {
+        self.bindings.pickup_tooltip.ok().is_some()
+    }
+}
+
 impl Frame<'_> {
     /// Draws `tooltip` into the UI, the way the game draws the tooltip of the pickup under the mouse
     /// in the world: pointing just above where the pickup is shown (in world units), and sliding
     /// there from the last one. Call it every frame while the tooltip may be visible: with the pickup
     /// it's for and where it's shown, or `None` to fade it out (still showing the last pickup's
     /// cell). The game's other tooltips draw in the same framebuffer as the menus: draw it from the
-    /// `menus` stage, or one that draws the UI.
+    /// `menus` stage, or one that draws the UI. Does nothing without `Game::has_pickup_tooltips`.
     pub fn draw_pickup_tooltip(
         &self,
         tooltip: &mut PickupTooltip,
         pointed: Option<(Pickup, Real2)>,
     ) {
+        let Some(bindings) = self.game().bindings.pickup_tooltip.ok() else {
+            return;
+        };
         if let Some((_, at)) = pointed {
             tooltip.anchor = if tooltip.is_visible() {
                 // With `dt`, not `frame_number`, as the game does: the UI animates while the game is
@@ -92,6 +104,7 @@ impl Frame<'_> {
             .and_then(|ndc| self.ui_camera().unproject(ndc));
         match anchor {
             Some(anchor) => self.draw_tooltip_at(
+                &bindings,
                 tooltip,
                 pointed.map(|(pickup, _)| pickup),
                 Real2::new(anchor.x, anchor.y + ANCHOR_ABOVE),
@@ -101,7 +114,13 @@ impl Frame<'_> {
     }
 
     /// Draws `tooltip` pointing at `anchor`, in UI units (see `mouse`), for `pickup`, or fading out.
-    fn draw_tooltip_at(&self, tooltip: &mut PickupTooltip, pickup: Option<Pickup>, anchor: Real2) {
+    fn draw_tooltip_at(
+        &self,
+        bindings: &PickupTooltipBindings,
+        tooltip: &mut PickupTooltip,
+        pickup: Option<Pickup>,
+        anchor: Real2,
+    ) {
         let game = self.game();
         let visible = tooltip.is_visible();
         let state = &mut tooltip.state;
@@ -132,7 +151,7 @@ impl Frame<'_> {
         // mouse. Besides drawing, it only updates the tooltip, and `last_item_count`, a static that
         // only it reads; it changes `w.em.cell_item_counts` while it runs, and changes it back.
         unsafe {
-            let draw: DoTooltip = std::mem::transmute(game.bindings.do_tooltip);
+            let draw: DoTooltip = std::mem::transmute(bindings.do_tooltip);
             draw(
                 self.ui_render_context() as *const c_void,
                 state,
@@ -141,7 +160,7 @@ impl Frame<'_> {
                 PICKUP_ANCHOR_MODE,
                 TranslationInfo::default(),
                 PICKUP_INSTANT_SLIDE,
-                free_genome_size(game),
+                free_genome_size(game, bindings),
                 PICKUP_PREVIEW,
             );
         }
@@ -150,15 +169,15 @@ impl Frame<'_> {
 
 /// How much genome size the player has left for new cells, as `render_game` works it out for the
 /// pickup tooltip: the edit menu's maximum, minus that of every cell it holds.
-fn free_genome_size(game: &Game) -> f32 {
-    let bindings = game.bindings;
+fn free_genome_size(game: &Game, bindings: &PickupTooltipBindings) -> f32 {
+    let world = game.bindings.world;
     // SAFETY: `w.em.cell_items` (a `cell_item*`, or null), `w.em.n_cell_items` and
     // `w.em.max_genome_size`.
     let (items, count, max) = unsafe {
         (
-            read::<usize>(bindings.world + bindings.cell_items),
-            read::<i32>(bindings.world + bindings.n_cell_items),
-            read::<f32>(bindings.world + bindings.max_genome_size),
+            read::<usize>(world + bindings.cell_items),
+            read::<i32>(world + bindings.n_cell_items),
+            read::<f32>(world + bindings.max_genome_size),
         )
     };
     if items == 0 {
@@ -179,7 +198,7 @@ fn free_genome_size(game: &Game) -> f32 {
             // current build): cells. The others have a `body_id` where cells have `material_index`.
             (kind == 0).then(|| Material::get(*game, material))?
         })
-        .map(|material| material.genome_size())
+        .map(|material| material.genome_size(bindings))
         .sum();
     max - used
 }
@@ -189,11 +208,16 @@ fn free_genome_size(game: &Game) -> f32 {
 #[derive(Clone, Copy)]
 pub struct WorldTooltip<'a> {
     game: Game<'a>,
+    bindings: WorldTooltipBindings,
 }
 
 impl<'a> Game<'a> {
-    pub fn world_tooltip(&self) -> WorldTooltip<'a> {
-        WorldTooltip { game: *self }
+    /// `None` if this version of the game doesn't have it as expected.
+    pub fn world_tooltip(&self) -> Option<WorldTooltip<'a>> {
+        Some(WorldTooltip {
+            game: *self,
+            bindings: self.bindings.world_tooltip.ok()?,
+        })
     }
 }
 
@@ -202,31 +226,27 @@ impl WorldTooltip<'_> {
     /// out otherwise.
     pub fn active(&self) -> bool {
         // SAFETY: `w.tooltip_active`, a bool, read as a byte in case it holds something else.
-        unsafe { read::<u8>(self.address(self.game.bindings.tooltip_active)) != 0 }
+        unsafe { read::<u8>(self.address(self.bindings.active)) != 0 }
     }
 
     pub fn set_active(&self, active: bool) {
         // SAFETY: As in `active`.
-        unsafe { write(self.address(self.game.bindings.tooltip_active), active) }
+        unsafe { write(self.address(self.bindings.active), active) }
     }
 
     /// Opacity, from 0 to 1: the game doesn't draw it at 0 unless it's active.
     pub fn alpha(&self) -> f32 {
         // SAFETY: `w.tooltip.alpha`, a float.
-        unsafe { read(self.alpha_address()) }
+        unsafe { read(self.address(self.bindings.alpha)) }
     }
 
     pub fn set_alpha(&self, alpha: f32) {
         // SAFETY: As in `alpha`; any float is valid.
-        unsafe { write(self.alpha_address(), alpha) }
+        unsafe { write(self.address(self.bindings.alpha), alpha) }
     }
 
     fn address(&self, offset: usize) -> usize {
         self.game.bindings.world + offset
-    }
-
-    fn alpha_address(&self) -> usize {
-        self.address(self.game.bindings.tooltip) + std::mem::offset_of!(TooltipState, alpha)
     }
 }
 
