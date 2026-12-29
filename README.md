@@ -2,7 +2,7 @@
 
 [![Game: Primordialis v0.2 beta](https://img.shields.io/badge/game-Primordialis_v0.2_beta-blue)](#compatibility)
 [![Latest release](https://img.shields.io/github/v/release/mickdekkers/primordialis-mods?label=mod)](../../releases/latest)
-[![VirusTotal: 0/69 detections](https://img.shields.io/badge/VirusTotal-0%2F69%20detections-brightgreen)](https://www.virustotal.com/gui/file/7cd5b0a7293a2a97ce8ab96d89ac23b048b37b5b001d23ff7c4f4bc4535c904d)
+[![VirusTotal: 0/70 detections](https://img.shields.io/badge/VirusTotal-0%2F70%20detections-brightgreen)](https://www.virustotal.com/gui/file/8761ebb492f37bd9766f443e323ea04ad33ce804b37a898577ddf337236d65fe)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D6)](#compatibility)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
